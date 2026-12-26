@@ -1,41 +1,62 @@
-# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
-
-# dependencies
+# Dependencies
 node_modules/
 
-# Expo
+# Expo & Build Outputs
 .expo/
+.expo-shared/
 dist/
 web-build/
+build/
+coverage/
 expo-env.d.ts
 
-# Native
+# Generated Native Directories (Root only; keeps modules/native-ocr/ios & android tracked!)
+/ios
+/android
+
+# Local Native Module Build Caches
+modules/*/android/build/
+modules/*/android/.gradle/
+modules/*/ios/build/
+modules/*/ios/Pods/
 .kotlin/
+
+# Signing, Certificates & Secrets
 *.orig.*
 *.jks
+*.keystore
 *.p8
 *.p12
 *.key
 *.mobileprovision
+*.pem
+.env
+.env.*
+!.env.example
 
-# Metro
+# Local SQLite Databases
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Local AI Assistant & Editor Folders
+.agents/
+.claude/
+.cursor/
+.gemini/
+.kiro/
+.vscode/
+.idea/
+
+# Metro, Logs & OS Metadata
 .metro-health-check*
-
-# debug
 npm-debug.*
 yarn-debug.*
 yarn-error.*
-
-# macOS
-.DS_Store
-*.pem
-
-# local env files
-.env*.local
-
-# typescript
+*.log
 *.tsbuildinfo
-
-# generated native folders
-/ios
-/android
+.DS_Store
+Thumbs.db

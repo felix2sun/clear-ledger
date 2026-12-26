@@ -1,0 +1,9 @@
+{
+  "name": "native-ocr",
+  "version": "1.0.0",
+  "description": "On-device offline Chinese OCR powered by Apple Vision (iOS) and Google ML Kit Chinese (Android)",
+  "main": "index.ts",
+  "license": "MIT",
+  "author": "felix2sun",
+  "homepage": "https://github.com/felix2sun/clear-ledger"
+}

@@ -1,0 +1,20 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.nativeocr'
+version = '1.0.0'
+
+android {
+  namespace "expo.modules.nativeocr"
+  defaultConfig {
+    versionCode 1
+    versionName "1.0.0"
+  }
+}
+
+dependencies {
+  // Bundled Google ML Kit V2 中文离线文字识别包（~5MB，国产安卓无需 Google Play 服务即可断网运行）
+  implementation 'com.google.mlkit:text-recognition-chinese:16.0.1'
+}

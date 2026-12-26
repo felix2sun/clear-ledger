@@ -1,15 +1,17 @@
 {
   "expo": {
-    "name": "myapp",
-    "slug": "myapp",
+    "name": "简账",
+    "slug": "clear-ledger",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.felix2sun.clearledger"
     },
     "android": {
+      "package": "com.felix2sun.clearledger",
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -20,6 +22,16 @@
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "plugins": [
+      "expo-sqlite",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "允许访问相册以选择微信、支付宝或银行支付截图进行自动记账",
+          "microphonePermission": false
+        }
+      ]
+    ]
   }
 }

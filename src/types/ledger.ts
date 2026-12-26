@@ -1,0 +1,283 @@
+export const DEFAULT_LEDGER_ID = 'ledger_default';
+/** 特殊视图标识：在明细与统计页查看所有账本汇总 */
+export const ALL_LEDGERS_VIEW_ID = 'ALL_LEDGERS';
+
+export interface LedgerBook {
+  id: string;
+  name: string;
+  icon: string;
+  color: string;
+  isDefault: boolean;
+  isArchived: boolean;
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BudgetRule {
+  id: string;
+  /** 所属账本 ID */
+  ledgerId: string;
+  /** null 表示该账本的「月度总预算」；非 null 表示指定「一级支出分类月预算」 */
+  primaryCategoryId: string | null;
+  /** 月度预算上限（单位：分，> 0） */
+  monthlyLimit: number;
+  updatedAt: number;
+}
+
+export type RecurringFrequency = 'daily' | 'weekly' | 'monthly' | 'yearly';
+
+export interface RecurringRule {
+  id: string;
+  name: string;
+  ledgerId: string;
+  type: 'expense' | 'income' | 'transfer';
+  amount: number;
+  feeAmount: number;
+  accountId: string;
+  toAccountId: string | null;
+  categoryId: string | null;
+  tagIds: string[];
+  note: string;
+  frequency: RecurringFrequency;
+  /** 下一次应自动生成流水的时间戳（毫秒） */
+  nextRunAt: number;
+  lastRunAt: number | null;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type AccountKind = 'asset' | 'liability';
+
+export type AccountSubType =
+  | 'cash'
+  | 'ewallet'
+  | 'debit_card'
+  | 'credit_card'
+  | 'credit_pay'
+  | 'other';
+
+export interface Account {
+  id: string;
+  name: string;
+  kind: AccountKind;
+  subType: AccountSubType;
+  /** 初始余额（单位：分；负债账户初始欠款存为负数，如欠 500 元 = -50000） */
+  initialBalance: number;
+  /** 当前余额（单位：分；资产为正，负债欠款为负） */
+  currentBalance: number;
+  currency: string;
+  icon: string;
+  color: string;
+  includeInNetWorth: boolean;
+  isArchived: boolean;
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type CategoryType = 'expense' | 'income';
+
+export interface Category {
+  id: string;
+  /** 一级分类为 null，二级子分类指向一级分类 id */
+  parentId: string | null;
+  type: CategoryType;
+  name: string;
+  icon: string;
+  color: string;
+  /** 系统内置分类（如转账手续费、报销差额）不可硬删除 */
+  isSystem: boolean;
+  /** 系统特殊用途标识 */
+  systemKey?: 'transfer_fee' | 'reimburse_loss' | 'reimburse_gain' | null;
+  isArchived: boolean;
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Tag {
+  id: string;
+  name: string;
+  color: string;
+  isArchived: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type TransactionType =
+  | 'expense'
+  | 'income'
+  | 'transfer'
+  | 'refund'
+  | 'reimbursement_settle'
+  | 'balance_adjustment';
+
+export type ReimbursableStatus = 'none' | 'pending' | 'settled';
+
+export interface Transaction {
+  id: string;
+  /** 所属账本 ID（账户全局共享，流水归属具体账本；旧数据自动归一化为 DEFAULT_LEDGER_ID） */
+  ledgerId?: string;
+  type: TransactionType;
+  /**
+   * 金额（单位：分）。
+   * - expense / income / transfer / refund / reimbursement_settle 均为正整数 (> 0)
+   * - balance_adjustment 为有符号差额 (targetBalance - previousBalance，可正可负)
+   */
+  amount: number;
+  /** 转账手续费（单位：分，默认 0，仅 type === 'transfer' 使用） */
+  feeAmount: number;
+  /** 主账户 ID（转账时为转出账户，退款/报销核销时为收款账户） */
+  accountId: string;
+  /** 转入账户 ID（仅 type === 'transfer' 使用） */
+  toAccountId: string | null;
+  /** 关联分类 ID（一级或二级分类） */
+  categoryId: string | null;
+  /** 关联父流水 ID（type === 'refund' 时指向原支出账单 ID） */
+  parentTransactionId: string | null;
+  /** 报销状态（仅 type === 'expense' 使用） */
+  reimbursableStatus: ReimbursableStatus;
+  currency: string;
+  /** 业务发生时间戳（毫秒） */
+  occurredAt: number;
+  note: string;
+  /** 关联标签 ID 列表 */
+  tagIds: string[];
+  /** 外部单号或幂等防重指纹（用于微信/支付宝 CSV 导入去重及周期记账防重复生成） */
+  externalRef?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ReimbursementItem {
+  settlementTransactionId: string;
+  expenseTransactionId: string;
+  allocatedAmount: number;
+}
+
+export interface CloudOcrConfig {
+  enabled: boolean;
+  /** OpenAI 兼容接口地址，如 https://dashscope.aliyuncs.com/compatible-mode/v1 或 https://api.siliconflow.cn/v1 */
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export interface LedgerSnapshot {
+  version: number;
+  exportedAt: number;
+  lastUsedAccountId: string | null;
+  /** 当前正在查看/记账的账本 ID（或 ALL_LEDGERS_VIEW_ID 查看全部账本汇总） */
+  activeLedgerId?: string;
+  ledgers?: LedgerBook[];
+  budgets?: BudgetRule[];
+  recurringRules?: RecurringRule[];
+  accounts: Account[];
+  categories: Category[];
+  tags: Tag[];
+  transactions: Transaction[];
+  reimbursementItems: ReimbursementItem[];
+  /** 本地自学习的「商户名(小写) ➔ 分类 ID」映射，让离线识别越用越准 */
+  merchantCategoryMap?: Record<string, string>;
+  /** 可选的云端多模态视觉 API 配置（保存在设备本地，供 Expo Go / Web 或复杂长图使用） */
+  cloudOcrConfig?: CloudOcrConfig;
+}
+
+export interface CreateExpenseOrIncomeInput {
+  ledgerId?: string;
+  type: 'expense' | 'income';
+  amount: number;
+  accountId: string;
+  categoryId: string;
+  occurredAt: number;
+  note?: string;
+  tagIds?: string[];
+  reimbursable?: boolean;
+  externalRef?: string | null;
+}
+
+export interface CreateTransferInput {
+  ledgerId?: string;
+  amount: number;
+  feeAmount?: number;
+  fromAccountId: string;
+  toAccountId: string;
+  occurredAt: number;
+  note?: string;
+  tagIds?: string[];
+  externalRef?: string | null;
+}
+
+export interface CreateRefundInput {
+  parentExpenseId: string;
+  amount: number;
+  refundAccountId: string;
+  occurredAt: number;
+  note?: string;
+}
+
+export interface SettleReimbursementInput {
+  ledgerId?: string;
+  expenseIds: string[];
+  actualReceivedAmount: number;
+  receiveAccountId: string;
+  occurredAt: number;
+  note?: string;
+}
+
+export interface AdjustBalanceInput {
+  accountId: string;
+  targetBalance: number;
+  occurredAt?: number;
+  note?: string;
+}
+
+export interface UpdateTransactionInput {
+  id: string;
+  ledgerId?: string;
+  amount?: number;
+  feeAmount?: number;
+  accountId?: string;
+  toAccountId?: string | null;
+  categoryId?: string | null;
+  occurredAt?: number;
+  note?: string;
+  tagIds?: string[];
+  reimbursable?: boolean;
+}
+
+export interface MonthlySummary {
+  year: number;
+  month: number;
+  /** 月度实际总支出（分）：普通支出 + 转账手续费 - 回溯关联到本月原单的退款 + 报销亏损差额 */
+  totalExpense: number;
+  /** 月度实际总收入（分）：普通收入 + 报销盈余补贴 */
+  totalIncome: number;
+  /** 月度结余（分）：totalIncome - totalExpense */
+  netBalance: number;
+}
+
+export interface NetWorthSummary {
+  /** 资产账户总额（分） */
+  totalAssets: number;
+  /** 负债账户欠款总额（分，以正数表示欠款规模） */
+  totalLiabilities: number;
+  /** 净资产（分，计入净资产的所有账户 currentBalance 代数和） */
+  netWorth: number;
+  /** 待报销垫付总额（分） */
+  pendingReimbursement: number;
+}
+
+export interface TransactionFilter {
+  /** 指定账本 ID；若为 null / undefined / ALL_LEDGERS_VIEW_ID 则查询全部账本 */
+  ledgerId?: string | null;
+  year?: number;
+  month?: number;
+  accountId?: string | null;
+  categoryId?: string | null;
+  tagId?: string | null;
+  type?: TransactionType | 'all';
+  keyword?: string;
+}

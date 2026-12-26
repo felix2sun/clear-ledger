@@ -1,12 +1,19 @@
 {
-  "name": "myapp",
+  "name": "clear-ledger",
   "version": "1.0.0",
   "main": "index.ts",
   "dependencies": {
+    "@expo/metro-runtime": "~58.0.19",
     "expo": "~58.1.5",
+    "expo-image-picker": "~58.0.10",
+    "expo-sqlite": "~58.0.20",
     "expo-status-bar": "~58.0.6",
     "react": "19.3.0",
-    "react-native": "0.88.2"
+    "react-dom": "19.3.0",
+    "react-native": "0.88.2",
+    "react-native-safe-area-context": "~5.11.1",
+    "react-native-svg": "15.16.0",
+    "react-native-web": "^0.21.4"
   },
   "devDependencies": {
     "@types/react": "~19.3.0",
@@ -16,7 +23,9 @@
     "start": "expo start",
     "android": "expo start --android",
     "ios": "expo start --ios",
-    "web": "expo start --web"
+    "web": "expo start --web",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc --ignoreConfig --outDir /tmp/jianzhang-test --module commonjs --moduleResolution bundler --target ES2022 --esModuleInterop --skipLibCheck --strict tests/node-test.d.ts tests/ledgerEngine.test.ts tests/receiptParser.test.ts tests/reportEngine.test.ts tests/v3Features.test.ts && node --test /tmp/jianzhang-test/tests/ledgerEngine.test.js /tmp/jianzhang-test/tests/receiptParser.test.js /tmp/jianzhang-test/tests/reportEngine.test.js /tmp/jianzhang-test/tests/v3Features.test.js"
   },
   "private": true
 }
