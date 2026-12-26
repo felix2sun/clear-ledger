@@ -284,7 +284,7 @@ export function RecurringManagePanel({
       <Modal
         visible={showModal}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setShowModal(false)}
       >
         <View
@@ -694,7 +694,7 @@ export function CsvImportExportCard({
       <Modal
         visible={showImportModal}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setShowImportModal(false)}
       >
         <View style={styles.backdrop}>

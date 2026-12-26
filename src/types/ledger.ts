@@ -204,6 +204,20 @@ export interface CloudOcrConfig {
   customPromptsByModel?: Record<string, string>;
 }
 
+/** 支持云同步软删除（Tombstone）的实体集合，与 LedgerSnapshot 中同名字段一一对应 */
+export type TombstoneCollection =
+  | 'ledgers'
+  | 'budgets'
+  | 'recurringRules'
+  | 'accounts'
+  | 'categories'
+  | 'tags'
+  | 'merchants'
+  | 'transactions';
+
+/** 记录「集合 ➔ 实体 ID ➔ 删除时间戳」，用于多端合并时保证离线删除不被旧数据复活 */
+export type SyncTombstones = Partial<Record<TombstoneCollection, Record<string, number>>>;
+
 export interface LedgerSnapshot {
   version: number;
   exportedAt: number;
@@ -220,6 +234,8 @@ export interface LedgerSnapshot {
   merchants?: Merchant[];
   transactions: Transaction[];
   reimbursementItems: ReimbursementItem[];
+  /** 硬删除记录（Tombstone），仅用于多端同步合并；旧数据缺省视为空 */
+  tombstones?: SyncTombstones;
   /** 本地自学习的「商户名(小写) ➔ 分类 ID」映射，让离线识别越用越准 */
   merchantCategoryMap?: Record<string, string>;
   /** 可选的云端多模态视觉 API 配置（保存在设备本地，供 Expo Go / Web 或复杂长图使用） */

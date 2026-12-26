@@ -3,6 +3,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
+  Easing,
+  Image,
   Modal,
   Platform,
   Pressable,
@@ -31,6 +33,7 @@ import { ALL_LEDGERS_VIEW_ID, DEFAULT_LEDGER_ID, Transaction } from './src/types
 type MainTab = 'transactions' | 'reports' | 'assets' | 'manage';
 
 const USE_NATIVE_DRIVER = Platform.OS !== 'web';
+const SPLASH_LOGO = require('./assets/splash-icon.png');
 
 const MemoTransactionsScreen = React.memo(TransactionsScreen);
 const MemoReportsScreen = React.memo(ReportsScreen);
@@ -131,6 +134,31 @@ function MainAppContent() {
   const [jumpFilterAccountId, setJumpFilterAccountId] = useState<string | null>(null);
   const [globalToast, setGlobalToast] = useState<string | null>(null);
   const [globalToastType, setGlobalToastType] = useState<'success' | 'error' | 'info'>('success');
+
+  // 无缝开屏过渡动画：与原生冷启动白底+居中图标一致，数据就绪后轻微缩放并平滑淡出
+  const [splashDone, setSplashDone] = useState(false);
+  const splashOpacity = useRef(new Animated.Value(1)).current;
+  const splashScale = useRef(new Animated.Value(1)).current;
+
+  useEffect(() => {
+    if (!ready || splashDone) return;
+    Animated.parallel([
+      Animated.timing(splashOpacity, {
+        toValue: 0,
+        duration: 260,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: USE_NATIVE_DRIVER,
+      }),
+      Animated.timing(splashScale, {
+        toValue: 1.06,
+        duration: 260,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: USE_NATIVE_DRIVER,
+      }),
+    ]).start(({ finished }) => {
+      if (finished) setSplashDone(true);
+    });
+  }, [ready, splashDone, splashOpacity, splashScale]);
 
   useEffect(() => {
     void ledgerActions.initialize();
@@ -296,11 +324,22 @@ function MainAppContent() {
     }
   };
 
+  const splashOverlay = !splashDone ? (
+    <Animated.View
+      pointerEvents={ready ? 'none' : 'auto'}
+      style={[styles.splashOverlay, { opacity: splashOpacity }]}
+    >
+      <Animated.View style={[styles.splashCenter, { transform: [{ scale: splashScale }] }]}>
+        <Image source={SPLASH_LOGO} style={styles.splashLogo} resizeMode="contain" />
+      </Animated.View>
+    </Animated.View>
+  ) : null;
+
   if (!ready) {
     return (
-      <View style={styles.loadingWrap}>
-        <ActivityIndicator size="large" color={COLORS.primary} />
-        <Text style={styles.loadingText}>正在加载本地账本...</Text>
+      <View style={styles.splashRoot}>
+        <StatusBar style="dark" />
+        {splashOverlay}
       </View>
     );
   }
@@ -598,6 +637,7 @@ function MainAppContent() {
           onSaved={(msg) => triggerGlobalToast(msg, 'success')}
         />
       </View>
+      {splashOverlay}
     </SafeAreaView>
   );
 }
@@ -623,17 +663,29 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.bgCanvas,
     overflow: 'hidden',
   },
-  loadingWrap: {
+  splashRoot: {
     flex: 1,
+    backgroundColor: '#FFFFFF',
+  },
+  splashOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: '#FFFFFF',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: COLORS.bgCanvas,
-    gap: 12,
+    zIndex: 10000,
+    elevation: 10000,
   },
-  loadingText: {
-    fontSize: 14,
-    color: COLORS.textSecondary,
-    fontWeight: '500',
+  splashCenter: {
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  splashLogo: {
+    width: 144,
+    height: 144,
   },
   header: {
     flexDirection: 'row',

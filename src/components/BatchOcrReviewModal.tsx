@@ -170,7 +170,7 @@ export function BatchOcrReviewModal({
   const activeTimeDraft = drafts.find((d) => d.id === editingTimeDraftId) ?? null;
 
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View style={styles.backdrop}>
         <Pressable style={styles.backdropTouch} onPress={onClose} />
         <View style={styles.sheet}>
@@ -517,7 +517,7 @@ export function BatchOcrReviewModal({
                                                 active && styles.miniChipTextActive,
                                               ]}
                                             >
-                                              {sub.icon} {sub.name}
+                                              {sub.name}
                                             </Text>
                                           </Pressable>
                                         );

@@ -18,6 +18,7 @@ import {
   createExpenseOrIncome,
   createTransfer,
   getTransactionLedgerId,
+  markTombstones,
   resolveWritableLedgerId,
 } from './ledgerEngine';
 import { computePeriodReport } from './reportEngine';
@@ -340,11 +341,23 @@ export function deleteOrArchiveLedgerBook(
     nextLedgers = norm.ledgers!.filter((l) => l.id !== ledgerId);
   }
 
+  const removedBudgetIds = hasTx
+    ? []
+    : (norm.budgets ?? []).filter((b) => b.ledgerId === ledgerId).map((b) => b.id);
+
   const defaultId =
     nextLedgers.find((l) => !l.isArchived && l.isDefault)?.id ?? DEFAULT_LEDGER_ID;
 
+  // 硬删除账本及其预算时记录 Tombstone，避免其他设备上的旧数据在同步合并时复活
+  const withLedgerTombstone = hasTx
+    ? norm
+    : { ...norm, tombstones: markTombstones(norm, 'ledgers', [ledgerId], now) };
+
   return {
-    ...norm,
+    ...withLedgerTombstone,
+    tombstones: hasTx
+      ? norm.tombstones
+      : markTombstones(withLedgerTombstone, 'budgets', removedBudgetIds, now),
     ledgers: nextLedgers,
     budgets: hasTx ? norm.budgets : (norm.budgets ?? []).filter((b) => b.ledgerId !== ledgerId),
     recurringRules: (norm.recurringRules ?? []).map((r) =>
@@ -704,10 +717,15 @@ export function toggleRecurringRule(
   };
 }
 
-export function deleteRecurringRule(snapshot: LedgerSnapshot, ruleId: string): LedgerSnapshot {
-  const norm = ensureV3Collections(snapshot);
+export function deleteRecurringRule(
+  snapshot: LedgerSnapshot,
+  ruleId: string,
+  now: number = Date.now()
+): LedgerSnapshot {
+  const norm = ensureV3Collections(snapshot, now);
   return {
     ...norm,
+    tombstones: markTombstones(norm, 'recurringRules', [ruleId], now),
     recurringRules: (norm.recurringRules ?? []).filter((r) => r.id !== ruleId),
   };
 }

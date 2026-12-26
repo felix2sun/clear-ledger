@@ -16,7 +16,9 @@ import {
   MonthlySummary,
   NetWorthSummary,
   SettleReimbursementInput,
+  SyncTombstones,
   Tag,
+  TombstoneCollection,
   Transaction,
   TransactionFilter,
   UpdateTransactionInput,
@@ -70,6 +72,7 @@ export function createInitialSnapshot(now: number = Date.now()): LedgerSnapshot 
     tags,
     transactions: [],
     reimbursementItems: [],
+    tombstones: {},
     merchantCategoryMap: {},
     cloudOcrConfig: {
       enabled: false,
@@ -78,6 +81,31 @@ export function createInitialSnapshot(now: number = Date.now()): LedgerSnapshot 
       model: 'qwen-vl-max',
     },
   };
+}
+
+/**
+ * 在快照中记录硬删除 Tombstone（collection + id ➔ 删除时间戳），供多端同步合并时剔除已删除实体。
+ */
+export function markTombstones(
+  snapshot: LedgerSnapshot,
+  collection: TombstoneCollection,
+  ids: Iterable<string>,
+  now: number = Date.now()
+): SyncTombstones {
+  const next: SyncTombstones = { ...(snapshot.tombstones ?? {}) };
+  const bucket = { ...(next[collection] ?? {}) };
+  let changed = false;
+  for (const id of ids) {
+    // 同一实体重复删除时保留较新的时间戳
+    if (!(bucket[id]! >= now)) {
+      bucket[id] = now;
+      changed = true;
+    }
+  }
+  if (changed) {
+    next[collection] = bucket;
+  }
+  return next;
 }
 
 /**
@@ -314,6 +342,7 @@ export function deleteOrArchiveAccount(
   }
   return {
     ...snapshot,
+    tombstones: markTombstones(snapshot, 'accounts', [accountId], now),
     accounts: remaining,
     lastUsedAccountId:
       snapshot.lastUsedAccountId === accountId
@@ -762,6 +791,7 @@ export function deleteTransaction(
     );
     return {
       ...snapshot,
+      tombstones: markTombstones(snapshot, 'transactions', [target.id], now),
       transactions: nextTransactions,
       reimbursementItems: nextReimbItems,
       accounts: recalculateAccounts(snapshot.accounts, nextTransactions),
@@ -781,6 +811,7 @@ export function deleteTransaction(
   const nextTransactions = snapshot.transactions.filter((t) => !idsToRemove.has(t.id));
   return {
     ...snapshot,
+    tombstones: markTombstones(snapshot, 'transactions', idsToRemove, now),
     transactions: nextTransactions,
     accounts: recalculateAccounts(snapshot.accounts, nextTransactions),
   };
@@ -905,6 +936,7 @@ export function archiveOrDeleteCategory(
 
   return {
     ...snapshot,
+    tombstones: markTombstones(snapshot, 'categories', familySet, now),
     categories: snapshot.categories.filter((c) => !familySet.has(c.id)),
   };
 }
@@ -948,9 +980,14 @@ export function saveTag(
   };
 }
 
-export function deleteTag(snapshot: LedgerSnapshot, tagId: string): LedgerSnapshot {
+export function deleteTag(
+  snapshot: LedgerSnapshot,
+  tagId: string,
+  now: number = Date.now()
+): LedgerSnapshot {
   return {
     ...snapshot,
+    tombstones: markTombstones(snapshot, 'tags', [tagId], now),
     tags: snapshot.tags.filter((t) => t.id !== tagId),
     transactions: snapshot.transactions.map((tx) =>
       tx.tagIds.includes(tagId)
@@ -1010,6 +1047,7 @@ export function deleteMerchant(snapshot: LedgerSnapshot, merchantId: string): Le
   const list = snapshot.merchants ?? [];
   return {
     ...snapshot,
+    tombstones: markTombstones(snapshot, 'merchants', [merchantId], Date.now()),
     merchants: list.filter((m) => m.id !== merchantId),
   };
 }
@@ -1288,6 +1326,8 @@ export function validateAndNormalizeBackup(rawJson: string): LedgerSnapshot {
       merchant: t.merchant ?? '',
     })),
     reimbursementItems: Array.isArray(parsed.reimbursementItems) ? parsed.reimbursementItems : [],
+    tombstones:
+      parsed.tombstones && typeof parsed.tombstones === 'object' ? parsed.tombstones : {},
     accountTypes: Array.isArray(parsed.accountTypes) ? parsed.accountTypes : undefined,
     transferCategoriesSeeded: Boolean(parsed.transferCategoriesSeeded),
     expenseCategoriesV2Synced: Boolean(parsed.expenseCategoriesV2Synced),

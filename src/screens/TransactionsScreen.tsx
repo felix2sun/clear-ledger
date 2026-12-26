@@ -1013,7 +1013,7 @@ export function TransactionsScreen({
       <Modal
         visible={refundTargetTx !== null}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setRefundTargetTx(null)}
       >
         <Pressable

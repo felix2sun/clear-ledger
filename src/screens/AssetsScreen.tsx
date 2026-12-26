@@ -540,7 +540,7 @@ export function AssetsScreen({
       <Modal
         visible={showAdjustModal && selectedAccount !== null}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setShowAdjustModal(false)}
       >
         <Pressable
@@ -655,7 +655,7 @@ export function AssetsScreen({
       <Modal
         visible={showFormModal}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setShowFormModal(false)}
       >
         <Pressable

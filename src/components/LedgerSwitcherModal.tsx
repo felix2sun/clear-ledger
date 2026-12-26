@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -60,6 +60,15 @@ export function LedgerSwitcherModal({
     null
   );
   const kb = useModalKeyboardPadding(visible);
+
+  useEffect(() => {
+    if (!visible) {
+      setShowForm(false);
+      setEditingBook(null);
+      setConfirmDeleteBook(null);
+      setToast(null);
+    }
+  }, [visible]);
 
   const showToast = (text: string, type: 'info' | 'error' | 'success' = 'info') => {
     setToast({ text, type });

@@ -247,6 +247,16 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
       }
     }
 
+    let tombstones: LedgerSnapshot['tombstones'] = {};
+    const rawTombstones = metaMap.get('tombstones');
+    if (rawTombstones) {
+      try {
+        tombstones = JSON.parse(rawTombstones);
+      } catch {
+        tombstones = {};
+      }
+    }
+
     let cloudOcrConfig: LedgerSnapshot['cloudOcrConfig'] = undefined;
     const rawCloudCfg = metaMap.get('cloud_ocr_config');
     if (rawCloudCfg) {
@@ -423,6 +433,7 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
       merchants,
       transactions,
       reimbursementItems,
+      tombstones,
       merchantCategoryMap,
       cloudOcrConfig,
       accountTypes,
@@ -499,6 +510,13 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
           'INSERT INTO app_meta (key, value) VALUES (?, ?)',
           'merchants',
           JSON.stringify(snapshot.merchants)
+        );
+      }
+      if (snapshot.tombstones && Object.keys(snapshot.tombstones).length > 0) {
+        await db.runAsync(
+          'INSERT INTO app_meta (key, value) VALUES (?, ?)',
+          'tombstones',
+          JSON.stringify(snapshot.tombstones)
         );
       }
       if (snapshot.cloudOcrConfig) {

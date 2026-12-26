@@ -31,6 +31,12 @@ import {
   validateAndNormalizeBackup,
 } from '../engine/ledgerEngine';
 import {
+  extractSyncPayload,
+  mergeSnapshots,
+  SyncableLedgerPayload,
+  tombstoneReplacedEntities,
+} from '../engine/syncEngine';
+import {
   deleteAccountType,
   deleteOrArchiveLedgerBook,
   deleteRecurringRule,
@@ -47,6 +53,15 @@ import {
   upsertBudgetRule,
 } from '../engine/v3Engine';
 import { normalizeMerchantKey, ParsedReceiptDraft } from '../ocr/receiptParser';
+import { createSyncStateStorage } from '../sync/syncStorage';
+import {
+  createSupabaseClient,
+  isSessionExpiring,
+  resolveSupabaseConfig,
+  SupabaseConfig,
+  SupabaseSyncError,
+} from '../sync/supabaseSync';
+import { EMPTY_SYNC_STATE, SyncResult, SyncState } from '../sync/types';
 import { createPlatformStorage } from '../storage/platformStorage';
 import {
   AdjustBalanceInput,
@@ -60,20 +75,34 @@ import {
   UpdateTransactionInput,
 } from '../types/ledger';
 
+export interface AuthOutcome {
+  ok: boolean;
+  error?: string;
+}
+
 export interface LedgerStoreState {
   ready: boolean;
   snapshot: LedgerSnapshot;
   error: string | null;
   autoRecurringNotice: string | null;
+  /** 设备本地的同步配置与状态（含登录会话） */
+  sync: SyncState;
+  /** 是否正在执行云同步 */
+  syncing: boolean;
+  syncError: string | null;
 }
 
 const storage = createPlatformStorage();
+const syncStateStorage = createSyncStateStorage();
 
 let state: LedgerStoreState = {
   ready: false,
   snapshot: createInitialSnapshot(),
   error: null,
   autoRecurringNotice: null,
+  sync: EMPTY_SYNC_STATE,
+  syncing: false,
+  syncError: null,
 };
 
 const listeners = new Set<() => void>();
@@ -128,6 +157,70 @@ function commitSnapshot(nextSnapshot: LedgerSnapshot) {
 }
 
 let initPromise: Promise<void> | null = null;
+let syncInitialized: Promise<void> | null = null;
+let syncing = false;
+
+/** 更新同步状态并落盘；存储失败只记录为同步错误，不影响本地记账 */
+function commitSyncState(patch: Partial<SyncState>): Promise<void> {
+  state = { ...state, sync: { ...state.sync, ...patch } };
+  emitChange();
+  return syncStateStorage.save(state.sync).catch((err: any) => {
+    state = { ...state, syncError: err?.message ?? '保存同步状态失败' };
+    emitChange();
+  });
+}
+
+async function loadSyncState(): Promise<void> {
+  if (!syncInitialized) {
+    syncInitialized = (async () => {
+      try {
+        const saved = await syncStateStorage.load();
+        if (saved) {
+          state = { ...state, sync: { ...EMPTY_SYNC_STATE, ...saved } };
+          emitChange();
+        }
+      } catch {
+        // 读取失败时保持默认（未登录）状态
+      }
+    })();
+  }
+  return syncInitialized;
+}
+
+/**
+ * 保证使用有效的 accessToken 执行请求：即将过期或返回 401 时自动用 refreshToken 刷新后重试一次。
+ */
+async function withFreshSession<T>(
+  session: SyncState['session'],
+  run: (session: NonNullable<SyncState['session']>) => Promise<T>
+): Promise<T> {
+  if (!session) throw new SupabaseSyncError('请先登录云同步账号');
+  const client = createSupabaseClient(requireSupabaseConfig());
+  let active = session;
+  if (isSessionExpiring(active)) {
+    active = await client.refreshSession(active);
+    await commitSyncState({ session: active });
+  }
+  try {
+    return await run(active);
+  } catch (err) {
+    if (!(err instanceof SupabaseSyncError) || !err.unauthorized) throw err;
+    const refreshed = await client.refreshSession(active);
+    await commitSyncState({ session: refreshed });
+    return run(refreshed);
+  }
+}
+
+function requireSupabaseConfig(): SupabaseConfig {
+  const config = resolveSupabaseConfig({
+    supabaseUrl: state.sync.supabaseUrl,
+    supabaseAnonKey: state.sync.supabaseAnonKey,
+  });
+  if (!config) {
+    throw new Error('请先配置 Supabase 服务地址与 Anon Key');
+  }
+  return config;
+}
 
 export const ledgerActions = {
   async initialize(): Promise<void> {
@@ -150,6 +243,7 @@ export const ledgerActions = {
             await storage.saveSnapshot(dueRes.snapshot);
           }
           state = {
+            ...state,
             ready: true,
             snapshot: dueRes.snapshot,
             error: null,
@@ -162,6 +256,7 @@ export const ledgerActions = {
           const fresh = ensureV3Collections(createInitialSnapshot());
           await storage.saveSnapshot(fresh);
           state = {
+            ...state,
             ready: true,
             snapshot: fresh,
             error: null,
@@ -170,6 +265,7 @@ export const ledgerActions = {
         }
       } catch (err: any) {
         state = {
+          ...state,
           ready: true,
           snapshot: ensureV3Collections(createInitialSnapshot()),
           error: err?.message ?? '读取本地账本失败，已使用默认账本初始化',
@@ -177,8 +273,185 @@ export const ledgerActions = {
         };
       }
       emitChange();
+      // 启动可选自动同步：已登录且开启开关时在后台同步一次，失败不打扰用户记账
+      void loadSyncState().then(() => {
+        if (state.sync.session && state.sync.autoSyncOnLaunch) {
+          void ledgerActions.syncNow();
+        }
+      });
     })();
     return initPromise;
+  },
+
+  // ==================== 云同步（Supabase Free） ====================
+  async saveSyncConfig(input: { supabaseUrl: string; supabaseAnonKey: string }) {
+    await loadSyncState();
+    await commitSyncState({
+      supabaseUrl: input.supabaseUrl.trim(),
+      supabaseAnonKey: input.supabaseAnonKey.trim(),
+    });
+  },
+
+  async setAutoSyncOnLaunch(enabled: boolean) {
+    await loadSyncState();
+    await commitSyncState({ autoSyncOnLaunch: enabled });
+  },
+
+  async signIn(email: string, password: string): Promise<AuthOutcome> {
+    await loadSyncState();
+    const client = createSupabaseClient(requireSupabaseConfig());
+    try {
+      const res = await client.signIn(email.trim(), password);
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+      state = { ...state, syncError: null };
+      await commitSyncState({
+        session: res.session,
+        lastSyncedRevision: null,
+        lastSyncedAt: null,
+      });
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message ?? '登录失败' };
+    }
+  },
+
+  async signUp(email: string, password: string): Promise<AuthOutcome> {
+    await loadSyncState();
+    const client = createSupabaseClient(requireSupabaseConfig());
+    try {
+      const res = await client.signUp(email.trim(), password);
+      if (!res.ok) {
+        return { ok: false, error: res.error };
+      }
+      state = { ...state, syncError: null };
+      await commitSyncState({
+        session: res.session,
+        lastSyncedRevision: null,
+        lastSyncedAt: null,
+      });
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message ?? '注册失败' };
+    }
+  },
+
+  async signOut() {
+    await loadSyncState();
+    const session = state.sync.session;
+    if (session) {
+      try {
+        await createSupabaseClient(requireSupabaseConfig()).signOut(session);
+      } catch {
+        // 远端登出失败也继续清理本地会话
+      }
+    }
+    state = { ...state, syncError: null };
+    await commitSyncState({
+      session: null,
+      lastSyncedRevision: null,
+      lastSyncedAt: null,
+    });
+  },
+
+  /**
+   * 立即同步（乐观锁防覆盖）：
+   * 1. 远端无记录 ➔ 以 revision = 1 插入本地数据；
+   * 2. 远端有记录 ➔ mergeSnapshots(local, remote) 后 PATCH ...&revision=eq.{remoteRev}；
+   * 3. PATCH 返回空数组（并发冲突）➔ 重新拉取、重新合并并重试一次。
+   */
+  async syncNow(): Promise<SyncResult> {
+    await loadSyncState();
+    if (syncing) {
+      return { ok: false, error: '正在同步中，请稍候' };
+    }
+    const startSession = state.sync.session;
+    if (!startSession) {
+      return { ok: false, error: '请先登录云同步账号' };
+    }
+    let config: SupabaseConfig;
+    try {
+      config = requireSupabaseConfig();
+    } catch (err: any) {
+      return { ok: false, error: err?.message ?? '同步配置缺失' };
+    }
+    syncing = true;
+    state = { ...state, syncing: true, syncError: null };
+    emitChange();
+    try {
+      const client = createSupabaseClient(config);
+      let retried = false;
+      let outcome: SyncResult | null = null;
+
+      for (let attempt = 0; attempt < 2 && !outcome; attempt += 1) {
+        // 每一轮都用最新的本地快照，避免同步期间用户的新操作被旧数据覆盖
+        const local = state.snapshot;
+        const record = await withFreshSession(state.sync.session, (s) =>
+          client.fetchSnapshot(s)
+        );
+        if (!record) {
+          try {
+            const inserted = await withFreshSession(state.sync.session, (s) =>
+              client.insertSnapshot(s, extractSyncPayload(local))
+            );
+            outcome = { ok: true, revision: inserted.revision, action: 'created' };
+            break;
+          } catch (err) {
+            // 两台设备同时首次同步触发 409：转为重试拉取合并
+            if (err instanceof SupabaseSyncError && err.status === 409 && attempt === 0) {
+              retried = true;
+              continue;
+            }
+            throw err;
+          }
+        }
+        const merged = mergeSnapshots(local, record.payload as Partial<SyncableLedgerPayload>);
+        const updated = await withFreshSession(state.sync.session, (s) =>
+          client.updateSnapshot(s, record.revision, extractSyncPayload(merged))
+        );
+        if (updated) {
+          outcome = { ok: true, revision: updated.revision, action: retried ? 'retried' : 'updated' };
+          // 网络往返期间本地可能有新改动：以当前最新快照再合并一次，避免丢失
+          commitSnapshot(mergeSnapshots(state.snapshot, extractSyncPayload(merged)));
+          break;
+        }
+        // 并发冲突：远端已被其他设备推进，重新拉取并重试一次
+        retried = true;
+        if (attempt === 1) {
+          outcome = { ok: false, error: '云端数据正被其他设备更新，请稍后重试' };
+        }
+    }
+
+      const result = outcome!;
+      if (result.ok) {
+        await commitSyncState({
+          lastSyncedRevision: result.revision,
+          lastSyncedAt: Date.now(),
+        });
+      }
+      return result;
+    } catch (err: any) {
+      const message = err?.message ?? '同步失败';
+      if (err instanceof SupabaseSyncError && err.unauthorized) {
+        // 刷新也失败：登录态失效，需重新登录
+        await commitSyncState({ session: null });
+      }
+      state = { ...state, syncError: message };
+      emitChange();
+      return { ok: false, error: message };
+    } finally {
+      syncing = false;
+      state = { ...state, syncing: false };
+      emitChange();
+    }
+  },
+
+  clearSyncError() {
+    if (state.syncError) {
+      state = { ...state, syncError: null };
+      emitChange();
+    }
   },
 
   clearAutoRecurringNotice() {
@@ -416,12 +689,19 @@ export const ledgerActions = {
         ? normalized.cloudOcrConfig
         : existingCloudOcr,
     };
-    commitSnapshot(merged);
+    // 导入是整体替换：为被替换掉的旧实体补 Tombstone，避免它们在下次同步时从云端复活
+    commitSnapshot({
+      ...merged,
+      tombstones: tombstoneReplacedEntities(state.snapshot, merged).tombstones,
+    });
   },
 
   resetAllData() {
     const fresh = ensureV3Collections(createInitialSnapshot());
-    commitSnapshot(fresh);
+    commitSnapshot({
+      ...fresh,
+      tombstones: tombstoneReplacedEntities(state.snapshot, fresh).tombstones,
+    });
   },
 };
 

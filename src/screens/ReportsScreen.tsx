@@ -1081,7 +1081,7 @@ export function ReportsScreen({
       <Modal
         visible={drillCategory !== null}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setDrillCatId(null)}
       >
         <View style={styles.backdrop}>
@@ -1302,7 +1302,7 @@ export function ReportsScreen({
       <Modal
         visible={drillTag !== null}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setDrillTagId(null)}
       >
         <View style={styles.backdrop}>
@@ -1471,7 +1471,7 @@ export function ReportsScreen({
       <Modal
         visible={drillMerchant !== null}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setDrillMerchantName(null)}
       >
         <View style={styles.backdrop}>

@@ -12,6 +12,7 @@ import {
   View,
 } from 'react-native';
 import { AutoFocusTextInput, useModalKeyboardPadding } from '../components/AutoFocusTextInput';
+import { CloudSyncCard } from '../components/CloudSyncCard';
 import { ConfirmDialog, ToastBanner } from '../components/ConfirmDialog';
 import { CsvImportExportCard, RecurringManagePanel } from '../components/V3ManagePanels';
 import {
@@ -189,7 +190,13 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
       };
   const [dragState, setDragState] = useState<DragState | null>(null);
   const lastTouchRef = useRef({ pageX: 0, pageY: 0 });
-  const dragOriginRef = useRef({ startPageX: 0, startPageY: 0, centerX: 0, centerY: 0 });
+  const dragOriginRef = useRef<{
+    startPageX: number;
+    startPageY: number;
+    centerX: number;
+    centerY: number;
+    slots: Array<{ x: number; y: number; width: number; height: number } | null>;
+  }>({ startPageX: 0, startPageY: 0, centerX: 0, centerY: 0, slots: [] });
   const primaryLayoutsRef = useRef<Record<string, { y: number; height: number }>>({});
   const subLayoutsRef = useRef<
     Record<string, Record<string, { x: number; y: number; width: number; height: number }>>
@@ -229,22 +236,35 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
   const startPrimaryDrag = (catId: string) => {
     const order = primaryCategories.map((c) => c.id);
     const lay = primaryLayoutsRef.current[catId];
+    // 拖动开始时按槽位索引冻结几何坐标，避免重排触发 onLayout 后引起槽位震荡闪烁
+    const slots = order.map((id) => {
+      const l = primaryLayoutsRef.current[id];
+      return l ? { x: 0, y: l.y, width: 0, height: l.height } : null;
+    });
     dragOriginRef.current = {
       startPageX: lastTouchRef.current.pageX,
       startPageY: lastTouchRef.current.pageY,
       centerX: 0,
       centerY: lay ? lay.y + lay.height / 2 : 0,
+      slots,
     };
     setDragState({ kind: 'primary', draggingId: catId, order, initialOrder: order });
   };
 
   const startSecondaryDrag = (parentId: string, subId: string, siblingIds: string[]) => {
-    const lay = subLayoutsRef.current[parentId]?.[subId];
+    const parentLayouts = subLayoutsRef.current[parentId] ?? {};
+    const lay = parentLayouts[subId];
+    // 拖动开始时按槽位索引冻结所有子分类位置，避免不同宽度胶囊重排后反复互换闪烁
+    const slots = siblingIds.map((id) => {
+      const l = parentLayouts[id];
+      return l ? { x: l.x, y: l.y, width: l.width, height: l.height } : null;
+    });
     dragOriginRef.current = {
       startPageX: lastTouchRef.current.pageX,
       startPageY: lastTouchRef.current.pageY,
       centerX: lay ? lay.x + lay.width / 2 : 0,
       centerY: lay ? lay.y + lay.height / 2 : 0,
+      slots,
     };
     setDragState({
       kind: 'secondary',
@@ -259,22 +279,26 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
     if (!dragState) return;
     const dx = pageX - dragOriginRef.current.startPageX;
     const dy = pageY - dragOriginRef.current.startPageY;
+    const slots = dragOriginRef.current.slots;
+    const curIdx = dragState.order.indexOf(dragState.draggingId);
+    if (curIdx === -1) return;
 
     if (dragState.kind === 'primary') {
       const curY = dragOriginRef.current.centerY + dy;
-      let bestIdx = dragState.order.indexOf(dragState.draggingId);
-      let bestDist = Infinity;
-      dragState.order.forEach((id, idx) => {
-        const lay = primaryLayoutsRef.current[id];
-        if (!lay) return;
-        const dist = Math.abs(curY - (lay.y + lay.height / 2));
+      const curSlot = slots[curIdx];
+      const curDist = curSlot ? Math.abs(curY - (curSlot.y + curSlot.height / 2)) : Infinity;
+      let bestIdx = curIdx;
+      let bestDist = curDist;
+      slots.forEach((slot, idx) => {
+        if (!slot) return;
+        const dist = Math.abs(curY - (slot.y + slot.height / 2));
         if (dist < bestDist) {
           bestDist = dist;
           bestIdx = idx;
         }
       });
-      const curIdx = dragState.order.indexOf(dragState.draggingId);
-      if (bestIdx !== -1 && bestIdx !== curIdx) {
+      // 加入 6px 迟滞阈值，防止手指停在两项边界时来回跳动
+      if (bestIdx !== curIdx && bestDist + 6 < curDist) {
         const nextOrder = [...dragState.order];
         nextOrder.splice(curIdx, 1);
         nextOrder.splice(bestIdx, 0, dragState.draggingId);
@@ -285,22 +309,23 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
 
     const curX = dragOriginRef.current.centerX + dx;
     const curY = dragOriginRef.current.centerY + dy;
-    const layouts = subLayoutsRef.current[dragState.parentId] ?? {};
-    let bestIdx = dragState.order.indexOf(dragState.draggingId);
-    let bestDist = Infinity;
-    dragState.order.forEach((id, idx) => {
-      const lay = layouts[id];
-      if (!lay) return;
-      const cx = lay.x + lay.width / 2;
-      const cy = lay.y + lay.height / 2;
+    const curSlot = slots[curIdx];
+    const curDist = curSlot
+      ? Math.hypot(curX - (curSlot.x + curSlot.width / 2), curY - (curSlot.y + curSlot.height / 2))
+      : Infinity;
+    let bestIdx = curIdx;
+    let bestDist = curDist;
+    slots.forEach((slot, idx) => {
+      if (!slot) return;
+      const cx = slot.x + slot.width / 2;
+      const cy = slot.y + slot.height / 2;
       const dist = Math.hypot(curX - cx, curY - cy);
       if (dist < bestDist) {
         bestDist = dist;
         bestIdx = idx;
       }
     });
-    const curIdx = dragState.order.indexOf(dragState.draggingId);
-    if (bestIdx !== -1 && bestIdx !== curIdx) {
+    if (bestIdx !== curIdx && bestDist + 6 < curDist) {
       const nextOrder = [...dragState.order];
       nextOrder.splice(curIdx, 1);
       nextOrder.splice(bestIdx, 0, dragState.draggingId);
@@ -1270,6 +1295,10 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
 
         {section === 'backup' && (
           <>
+            <CloudSyncCard
+              onNotify={(text, type = 'info') => showToast(text, type)}
+            />
+
             <CsvImportExportCard
               snapshot={snapshot}
               onNotify={(text, type = 'info') => showToast(text, type)}
@@ -1349,7 +1378,7 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
       <Modal
         visible={showCatModal}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setShowCatModal(false)}
       >
         <Pressable
@@ -1433,7 +1462,7 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
       <Modal
         visible={showAccTypeModal}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setShowAccTypeModal(false)}
       >
         <Pressable
@@ -1527,7 +1556,7 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
       <Modal
         visible={showTagModal}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setShowTagModal(false)}
       >
         <Pressable
@@ -1585,7 +1614,7 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
       <Modal
         visible={showMerchantModal}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setShowMerchantModal(false)}
       >
         <Pressable
@@ -1628,7 +1657,7 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
       <Modal
         visible={showBackupModal !== null}
         transparent
-        animationType="slide"
+        animationType="fade"
         onRequestClose={() => setShowBackupModal(null)}
       >
         <Pressable
@@ -1760,7 +1789,7 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
       <ConfirmDialog
         visible={confirmReset}
         title="重置本地账本"
-        message="确认清空所有已记录的账单并恢复为初始默认账户与分类吗？此操作不可撤销。"
+        message="确认清空所有已记录的账单并恢复为初始默认账户与分类吗？此操作不可撤销。若已登录云同步，被清空的数据会在下次同步时从云端及其他设备一并删除。"
         confirmLabel="确认重置"
         destructive
         onCancel={() => setConfirmReset(false)}

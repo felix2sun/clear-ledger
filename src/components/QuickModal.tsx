@@ -34,8 +34,10 @@ export interface QuickModalProps {
 }
 
 /**
- * 轻量弹层：自绘遮罩淡入 + 内容短距离上滑，原生驱动，时长可控（默认 开 180ms / 关 140ms），
- * 替代 RN Modal 自带 ~300ms 的 slide/fade 动画，打开更跟手。
+ * 轻量弹层：
+ * - 非 inline 模式直接使用原生 Modal 的 `animationType="fade"`，由系统窗口层统一做渐入渐出，
+ *   与全局其他弹框完全一致，避免 Android 弹窗窗口刚挂载时自定义透明度动画产生首帧跳动。
+ * - inline 模式（已在 Modal 内部的二级弹层）使用原生驱动的纯 opacity 渐入渐出。
  */
 export function QuickModal({
   visible,
@@ -43,17 +45,18 @@ export function QuickModal({
   onBackdropPress,
   placement = 'sheet',
   inline = false,
-  openDuration = 180,
-  closeDuration = 140,
+  openDuration = 160,
+  closeDuration = 130,
   overlay,
   contentStyle,
   children,
 }: QuickModalProps) {
   const [mounted, setMounted] = useState(visible);
   const progress = useRef(new Animated.Value(visible ? 1 : 0)).current;
-  const kb = useModalKeyboardPadding(mounted && !inline);
+  const kb = useModalKeyboardPadding(visible && !inline);
 
   useEffect(() => {
+    if (!inline) return;
     if (visible) {
       setMounted(true);
       progress.stopAnimation();
@@ -75,54 +78,52 @@ export function QuickModal({
       });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible]);
-
-  if (!mounted) return null;
-
-  const contentAnimStyle =
-    placement === 'sheet'
-      ? {
-          opacity: progress.interpolate({ inputRange: [0, 0.4, 1], outputRange: [0, 1, 1] }),
-          transform: [
-            { translateY: progress.interpolate({ inputRange: [0, 1], outputRange: [48, 0] }) },
-          ],
-        }
-      : {
-          opacity: progress,
-          transform: [
-            { scale: progress.interpolate({ inputRange: [0, 1], outputRange: [0.96, 1] }) },
-          ],
-        };
-
-  const body = (
-    <View
-      onLayout={!inline ? kb.onLayout : undefined}
-      style={[
-        styles.root,
-        placement === 'center' && styles.rootCenter,
-        !inline && kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom },
-      ]}
-      pointerEvents={visible ? 'auto' : 'none'}
-    >
-      <Animated.View style={[StyleSheet.absoluteFill, styles.backdrop, { opacity: progress }]}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onBackdropPress ?? onRequestClose} />
-      </Animated.View>
-      <Animated.View
-        style={[placement === 'center' ? styles.centerWrap : styles.sheetWrap, contentStyle, contentAnimStyle]}
-      >
-        {children}
-      </Animated.View>
-      {overlay}
-    </View>
-  );
+  }, [visible, inline]);
 
   if (inline) {
-    return <View style={[StyleSheet.absoluteFill, styles.inlineLayer]}>{body}</View>;
+    if (!mounted) return null;
+    return (
+      <View style={[StyleSheet.absoluteFill, styles.inlineLayer]}>
+        <View
+          style={[styles.root, placement === 'center' && styles.rootCenter]}
+          pointerEvents={visible ? 'auto' : 'none'}
+        >
+          <Animated.View style={[StyleSheet.absoluteFill, styles.backdrop, { opacity: progress }]}>
+            <Pressable style={StyleSheet.absoluteFill} onPress={onBackdropPress ?? onRequestClose} />
+          </Animated.View>
+          <Animated.View
+            style={[
+              placement === 'center' ? styles.centerWrap : styles.sheetWrap,
+              contentStyle,
+              { opacity: progress },
+            ]}
+          >
+            {children}
+          </Animated.View>
+          {overlay}
+        </View>
+      </View>
+    );
   }
 
   return (
-    <Modal visible transparent animationType="none" onRequestClose={onRequestClose}>
-      {body}
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onRequestClose}>
+      <View
+        onLayout={kb.onLayout}
+        style={[
+          styles.root,
+          placement === 'center' && styles.rootCenter,
+          kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom },
+        ]}
+      >
+        <View style={[StyleSheet.absoluteFill, styles.backdrop]}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={onBackdropPress ?? onRequestClose} />
+        </View>
+        <View style={[placement === 'center' ? styles.centerWrap : styles.sheetWrap, contentStyle]}>
+          {children}
+        </View>
+        {overlay}
+      </View>
     </Modal>
   );
 }
