@@ -1,0 +1,30 @@
+[
+  {
+    "image": "01-wechat-coffee.jpg",
+    "desc": "微信支付含立减优惠（核对是否取实付金额）",
+    "expected": {
+      "type": "expense",
+      "amountYuan": "28.50",
+      "date": "2026-12-25",
+      "merchant": "瑞幸咖啡"
+    }
+  },
+  {
+    "image": "02-no-date.jpg",
+    "desc": "截图无年月日（date 填 TODAY 会自动校验是否落到当天）",
+    "expected": {
+      "type": "expense",
+      "amountYuan": "18.00",
+      "date": "TODAY",
+      "merchant": ""
+    }
+  },
+  {
+    "image": "03-withdraw.jpg",
+    "desc": "微信零钱提现（核对是否为转账）",
+    "expected": {
+      "type": "transfer",
+      "amountYuan": "1000.00"
+    }
+  }
+]

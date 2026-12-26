@@ -1,7 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Keyboard,
-  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -28,6 +27,7 @@ import {
 import { CalculatorKeypad } from './CalculatorKeypad';
 import { ToastBanner } from './ConfirmDialog';
 import { DateTimePickerModal } from './DateTimePickerModal';
+import { QuickModal } from './QuickModal';
 
 export type RecordTabType = 'expense' | 'income' | 'transfer';
 
@@ -36,6 +36,10 @@ export interface RecordTransactionModalProps {
   snapshot: LedgerSnapshot;
   editingTransaction?: Transaction | null;
   prefillDraft?: ParsedReceiptDraft | null;
+  /** 新建账单时的默认发生时间（如从首页日历点击某天） */
+  initialOccurredAt?: number | null;
+  /** 新建账单时的默认选中账户（如从账户流水明细页点击记一笔） */
+  initialAccountId?: string | null;
   onTriggerOcr?: () => void;
   onClose: () => void;
   onSaved?: (message: string) => void;
@@ -46,13 +50,27 @@ export function RecordTransactionModal({
   snapshot,
   editingTransaction = null,
   prefillDraft = null,
+  initialOccurredAt = null,
+  initialAccountId = null,
   onTriggerOcr,
   onClose,
   onSaved,
 }: RecordTransactionModalProps) {
   const activeAccounts = useMemo(
-    () => snapshot.accounts.filter((a) => !a.isArchived),
+    () => snapshot.accounts.filter((a) => !a.isArchived && !a.isHidden),
     [snapshot.accounts]
+  );
+
+  // 账户选择器分组：与资产页一致，分为「资产账户」「信用 / 负债账户」
+  const groupedAccounts = useMemo(
+    () =>
+      [
+        { subType: 'asset', label: '资产账户', icon: '💰', kind: 'asset' as const },
+        { subType: 'liability', label: '信用 / 负债账户', icon: '💳', kind: 'liability' as const },
+      ]
+        .map((g) => ({ ...g, accounts: activeAccounts.filter((a) => a.kind === g.kind) }))
+        .filter((g) => g.accounts.length > 0),
+    [activeAccounts]
   );
 
   const activeLedgers = useMemo(
@@ -85,9 +103,12 @@ export function RecordTransactionModal({
 
   const [reimbursable, setReimbursable] = useState(false);
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [merchant, setMerchant] = useState('');
+  const [showMerchantPicker, setShowMerchantPicker] = useState(false);
   const [showQuickTagInput, setShowQuickTagInput] = useState(false);
   const [quickTagName, setQuickTagName] = useState('');
   const [note, setNote] = useState('');
+  const middleScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   const [toast, setToast] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(
     null
@@ -111,22 +132,23 @@ export function RecordTransactionModal({
 
   // 当前收支类型的可用一级分类
   const primaryCategories = useMemo(() => {
-    if (tab === 'transfer') return [];
-    return snapshot.categories.filter(
-      (c) => !c.isArchived && c.type === tab && c.parentId === null
-    );
+    return snapshot.categories
+      .filter((c) => !c.isArchived && c.type === tab && c.parentId === null)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
   }, [snapshot.categories, tab]);
 
   // 当前选中一级分类下的二级子分类
   const secondaryCategories = useMemo(() => {
-    if (!selectedPrimaryCatId || tab === 'transfer') return [];
-    return snapshot.categories.filter(
-      (c) =>
-        !c.isArchived &&
-        c.type === tab &&
-        c.parentId === selectedPrimaryCatId &&
-        !c.systemKey
-    );
+    if (!selectedPrimaryCatId) return [];
+    return snapshot.categories
+      .filter(
+        (c) =>
+          !c.isArchived &&
+          c.type === tab &&
+          c.parentId === selectedPrimaryCatId &&
+          !c.systemKey
+      )
+      .sort((a, b) => a.sortOrder - b.sortOrder);
   }, [snapshot.categories, selectedPrimaryCatId, tab]);
 
   // 初始化或打开弹窗时重置状态（默认收起数字键盘，点击金额时再弹出）
@@ -137,6 +159,7 @@ export function RecordTransactionModal({
     setShowDateTimePicker(false);
     setShowAccountPicker(null);
     setShowLedgerPicker(false);
+    setShowMerchantPicker(false);
     setShowQuickTagInput(false);
 
     const writableLedgerId = editingTransaction
@@ -145,10 +168,13 @@ export function RecordTransactionModal({
     setSelectedLedgerId(writableLedgerId);
 
     const defaultAccId =
-      (snapshot.lastUsedAccountId &&
-      activeAccounts.some((a) => a.id === snapshot.lastUsedAccountId)
-        ? snapshot.lastUsedAccountId
-        : activeAccounts[0]?.id) ?? '';
+      (initialAccountId &&
+      snapshot.accounts.some((a) => !a.isArchived && a.id === initialAccountId)
+        ? initialAccountId
+        : snapshot.lastUsedAccountId &&
+            activeAccounts.some((a) => a.id === snapshot.lastUsedAccountId)
+          ? snapshot.lastUsedAccountId
+          : activeAccounts[0]?.id) ?? '';
 
     const secondAccId =
       activeAccounts.find((a) => a.id !== defaultAccId)?.id ?? defaultAccId;
@@ -168,15 +194,14 @@ export function RecordTransactionModal({
       setOccurredAt(tx.occurredAt);
       setReimbursable(tx.reimbursableStatus === 'pending');
       setSelectedTagIds([...tx.tagIds]);
+      setMerchant(tx.merchant ?? '');
       setNote(tx.note);
 
-      if (tx.categoryId) {
-        const cat = snapshot.categories.find((c) => c.id === tx.categoryId);
-        if (cat) {
-          setSelectedPrimaryCatId(cat.parentId ?? cat.id);
-          setSelectedCategoryId(cat.id);
-        }
-      }
+      const editCat = tx.categoryId
+        ? snapshot.categories.find((c) => c.id === tx.categoryId)
+        : undefined;
+      setSelectedPrimaryCatId(editCat ? editCat.parentId ?? editCat.id : null);
+      setSelectedCategoryId(editCat ? editCat.id : null);
     } else if (prefillDraft) {
       setTab(prefillDraft.type);
       setExpression(prefillDraft.amount > 0 ? centsToPlainInput(prefillDraft.amount) : '');
@@ -187,6 +212,7 @@ export function RecordTransactionModal({
       setOccurredAt(prefillDraft.occurredAt || Date.now());
       setReimbursable(false);
       setSelectedTagIds([]);
+      setMerchant(prefillDraft.merchant || '');
       setNote(prefillDraft.note || '');
 
       if (prefillDraft.categoryId) {
@@ -201,6 +227,9 @@ export function RecordTransactionModal({
         );
         setSelectedPrimaryCatId(fallbackCat?.id ?? null);
         setSelectedCategoryId(fallbackCat?.id ?? null);
+      } else {
+        setSelectedPrimaryCatId(null);
+        setSelectedCategoryId(null);
       }
 
       if (prefillDraft.amount <= 0) {
@@ -216,9 +245,10 @@ export function RecordTransactionModal({
       setToAccountId(secondAccId);
       setFeeInput('');
       setShowFeeInput(false);
-      setOccurredAt(Date.now());
+      setOccurredAt(initialOccurredAt ?? Date.now());
       setReimbursable(false);
       setSelectedTagIds([]);
+      setMerchant('');
       setNote('');
 
       const firstExp = snapshot.categories.find(
@@ -227,7 +257,7 @@ export function RecordTransactionModal({
       setSelectedPrimaryCatId(firstExp?.id ?? null);
       setSelectedCategoryId(firstExp?.id ?? null);
     }
-  }, [visible, editingTransaction, prefillDraft]);
+  }, [visible, editingTransaction, prefillDraft, initialOccurredAt, initialAccountId]);
 
   // 切换支出 / 收入 / 转账 Tab
   const handleSwitchTab = (nextTab: RecordTabType) => {
@@ -240,6 +270,10 @@ export function RecordTransactionModal({
       );
       setSelectedPrimaryCatId(firstCat?.id ?? null);
       setSelectedCategoryId(firstCat?.id ?? null);
+    } else {
+      // 转账分类可选，默认不分类
+      setSelectedPrimaryCatId(null);
+      setSelectedCategoryId(null);
     }
     if (nextTab !== 'expense') {
       setReimbursable(false);
@@ -248,6 +282,12 @@ export function RecordTransactionModal({
 
   const handleSelectPrimaryCategory = (cat: Category) => {
     dismissKeypad();
+    // 转账分类可再次点击取消
+    if (tab === 'transfer' && selectedPrimaryCatId === cat.id) {
+      setSelectedPrimaryCatId(null);
+      setSelectedCategoryId(null);
+      return;
+    }
     setSelectedPrimaryCatId(cat.id);
     setSelectedCategoryId(cat.id);
   };
@@ -303,8 +343,9 @@ export function RecordTransactionModal({
           feeAmount: feeCents,
           accountId,
           toAccountId: tab === 'transfer' ? toAccountId : null,
-          categoryId: tab === 'transfer' ? null : selectedCategoryId,
+          categoryId: selectedCategoryId,
           occurredAt,
+          merchant,
           note,
           tagIds: selectedTagIds,
           reimbursable: tab === 'expense' ? reimbursable : false,
@@ -326,7 +367,9 @@ export function RecordTransactionModal({
           feeAmount: feeCents,
           fromAccountId: accountId,
           toAccountId,
+          categoryId: selectedCategoryId,
           occurredAt,
+          merchant,
           note,
           tagIds: selectedTagIds,
         });
@@ -342,11 +385,14 @@ export function RecordTransactionModal({
           accountId,
           categoryId: selectedCategoryId,
           occurredAt,
+          merchant,
           note,
           tagIds: selectedTagIds,
           reimbursable: tab === 'expense' ? reimbursable : false,
         });
-        if (prefillDraft?.merchant) {
+        if (merchant.trim()) {
+          ledgerActions.learnMerchantCategory(merchant.trim(), selectedCategoryId);
+        } else if (prefillDraft?.merchant) {
           ledgerActions.learnMerchantCategory(prefillDraft.merchant, selectedCategoryId);
         }
       }
@@ -354,6 +400,8 @@ export function RecordTransactionModal({
       const savedFormatted = formatCents(evalInfo.valueCents, { showSymbol: true });
       if (keepOpen) {
         setExpression('');
+        setMerchant('');
+        setShowMerchantPicker(false);
         setNote('');
         setFeeInput('');
         showToast(`已记一笔 ${savedFormatted}，可继续输入`, 'success');
@@ -369,18 +417,33 @@ export function RecordTransactionModal({
   const parsedFeePreview = Math.max(0, yuanToCents(feeInput || '0') || 0);
 
   return (
-    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
-      <View style={styles.backdrop}>
-        <Pressable
-          style={styles.backdropDismiss}
-          onPress={() => {
-            if (keypadVisible) {
-              setKeypadVisible(false);
-            } else {
-              onClose();
-            }
+    <QuickModal
+      visible={visible}
+      onRequestClose={onClose}
+      openDuration={220}
+      closeDuration={160}
+      contentStyle={styles.sheetWrap}
+      onBackdropPress={() => {
+        if (keypadVisible) {
+          setKeypadVisible(false);
+        } else {
+          onClose();
+        }
+      }}
+      overlay={
+        <DateTimePickerModal
+          inline
+          visible={showDateTimePicker}
+          value={occurredAt}
+          accentColor={accentColor}
+          onConfirm={(ts) => {
+            setOccurredAt(ts);
+            setShowDateTimePicker(false);
           }}
+          onClose={() => setShowDateTimePicker(false)}
         />
+      }
+    >
         <View style={styles.sheet}>
           {/* 顶部栏：关闭 + 支出/收入/转账分段（点击顶部任意处收起数字键盘） */}
           <View
@@ -468,7 +531,11 @@ export function RecordTransactionModal({
             <Pressable style={styles.amountHeaderLeft} onPress={dismissKeypad}>
               <View style={[styles.selectedIconBubble, { backgroundColor: `${accentColor}15` }]}>
                 <Text style={{ fontSize: 18 }}>
-                  {tab === 'transfer' ? '⇄' : currentCatDisplay.icon}
+                  {tab === 'transfer'
+                    ? selectedCategoryId
+                      ? currentCatDisplay.icon
+                      : '⇄'
+                    : currentCatDisplay.icon}
                 </Text>
               </View>
               <View style={{ flexShrink: 1 }}>
@@ -479,6 +546,9 @@ export function RecordTransactionModal({
                       ? '订单退款'
                       : currentCatDisplay.label}
                 </Text>
+                {tab === 'transfer' && selectedCategoryId && (
+                  <Text style={styles.selectedCatHint}>{currentCatDisplay.label}</Text>
+                )}
                 {tab !== 'transfer' && !currentCatDisplay.secondary && selectedPrimaryCatId && (
                   <Text style={styles.selectedCatHint}>可直接保存，也可点选二级分类</Text>
                 )}
@@ -522,6 +592,7 @@ export function RecordTransactionModal({
             }}
           >
             <ScrollView
+              ref={middleScrollRef}
               style={styles.middleScroll}
               contentContainerStyle={styles.middleContent}
               keyboardShouldPersistTaps="handled"
@@ -630,10 +701,14 @@ export function RecordTransactionModal({
                     )}
                   </View>
                 </View>
-              ) : (
+              ) : null}
+              {(tab !== 'transfer' || primaryCategories.length > 0) &&
                 editingTransaction?.type !== 'refund' &&
                 editingTransaction?.type !== 'balance_adjustment' && (
                   <View style={styles.categorySection}>
+                    {tab === 'transfer' && (
+                      <Text style={styles.transferCatTitle}>转账分类（可选，再次点击取消）</Text>
+                    )}
                     {/* 紧凑版一级分类网格（每行 5 个，紧凑小巧） */}
                     <View style={styles.primaryCatGrid}>
                       {primaryCategories.map((cat) => {
@@ -716,7 +791,7 @@ export function RecordTransactionModal({
                                     isSubActive && { color: COLORS.textInverse },
                                   ]}
                                 >
-                                  {sub.icon} {sub.name}
+                                  {sub.name}
                                 </Text>
                               </Pressable>
                             );
@@ -725,8 +800,7 @@ export function RecordTransactionModal({
                       </View>
                     )}
                   </View>
-                )
-              )}
+                )}
 
               {/* 账户就地展开选择器 */}
               {showAccountPicker !== null && (
@@ -734,8 +808,13 @@ export function RecordTransactionModal({
                   <Text style={styles.inlinePickerTitle}>
                     选择{showAccountPicker === 'to' ? '转入账户' : '账户'}
                   </Text>
+                  {groupedAccounts.map((group) => (
+                  <View key={group.subType} style={styles.accGroup}>
+                  <Text style={styles.accGroupTitle}>
+                    {group.label}
+                  </Text>
                   <View style={styles.accountChipsWrap}>
-                    {activeAccounts.map((acc) => {
+                    {group.accounts.map((acc) => {
                       const currentId = showAccountPicker === 'to' ? toAccountId : accountId;
                       const active = currentId === acc.id;
                       return (
@@ -764,6 +843,8 @@ export function RecordTransactionModal({
                       );
                     })}
                   </View>
+                  </View>
+                  ))}
                 </View>
               )}
 
@@ -799,7 +880,61 @@ export function RecordTransactionModal({
                 </View>
               )}
 
-              {/* 快捷属性条：账本（多账本时显示）、账户、日期时间选择器（精确到时:分）、可报销 */}
+              {/* 商户就地展开选择器 */}
+              {showMerchantPicker && (
+                <View style={styles.inlinePickerCard}>
+                  <Text style={styles.inlinePickerTitle}>选择或输入商户</Text>
+                  <View style={styles.merchantInputRow}>
+                    <TextInput
+                      style={styles.merchantInput}
+                      value={merchant}
+                      onFocus={dismissKeypad}
+                      onChangeText={setMerchant}
+                      placeholder="输入商户名，如 瑞幸咖啡、盒马..."
+                      placeholderTextColor={COLORS.textMuted}
+                    />
+                    {merchant.trim().length > 0 && (
+                      <Pressable
+                        style={styles.merchantClearBtn}
+                        onPress={() => setMerchant('')}
+                      >
+                        <Text style={styles.merchantClearText}>清空</Text>
+                      </Pressable>
+                    )}
+                  </View>
+                  {(snapshot.merchants ?? []).filter((m) => !m.isArchived).length > 0 && (
+                    <View style={[styles.accountChipsWrap, { marginTop: 8 }]}>
+                      {(snapshot.merchants ?? [])
+                        .filter((m) => !m.isArchived)
+                        .map((m) => {
+                          const active = merchant.trim() === m.name;
+                          return (
+                            <Pressable
+                              key={m.id}
+                              style={[styles.accSelectChip, active && styles.accSelectChipActive]}
+                              onPress={() => {
+                                dismissKeypad();
+                                setMerchant(active ? '' : m.name);
+                                setShowMerchantPicker(false);
+                              }}
+                            >
+                              <Text
+                                style={[
+                                  styles.accSelectChipText,
+                                  active && styles.accSelectChipTextActive,
+                                ]}
+                              >
+                                🏪 {m.name}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                    </View>
+                  )}
+                </View>
+              )}
+
+              {/* 快捷属性条：账本（多账本时显示）、账户、商户、日期时间选择器（精确到时:分）、可报销 */}
               <View style={styles.metaPillsRow}>
                 {activeLedgers.length > 1 && (() => {
                   const curBook = activeLedgers.find((l) => l.id === selectedLedgerId);
@@ -831,6 +966,24 @@ export function RecordTransactionModal({
                     </Text>
                   </Pressable>
                 )}
+
+                <Pressable
+                  style={[styles.metaPill, merchant.trim() ? styles.merchantPillActive : null]}
+                  onPress={() => {
+                    dismissKeypad();
+                    setShowMerchantPicker((v) => !v);
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.metaPillText,
+                      merchant.trim() ? styles.merchantPillTextActive : null,
+                    ]}
+                    numberOfLines={1}
+                  >
+                    🏪 {merchant.trim() || '商户'} ▾
+                  </Text>
+                </Pressable>
 
                 <Pressable
                   style={styles.metaPill}
@@ -938,7 +1091,10 @@ export function RecordTransactionModal({
               <TextInput
                 style={styles.noteInput}
                 value={note}
-                onFocus={dismissKeypad}
+                onFocus={() => {
+                  dismissKeypad();
+                  setTimeout(() => middleScrollRef.current?.scrollToEnd({ animated: true }), 260);
+                }}
                 onChangeText={setNote}
                 placeholder="写点备注（如：和朋友聚餐、双十一凑单...）"
                 placeholderTextColor={COLORS.textMuted}
@@ -956,6 +1112,7 @@ export function RecordTransactionModal({
               showSaveAnother={!editingTransaction}
               accentColor={accentColor}
               submitLabel={editingTransaction ? '保存修改' : '完成'}
+              onCollapse={() => setKeypadVisible(false)}
             />
           ) : (
             <View style={styles.collapsedFooter}>
@@ -978,20 +1135,8 @@ export function RecordTransactionModal({
             </View>
           )}
 
-          {/* 日期 + 小时:分钟 选择器 */}
-          <DateTimePickerModal
-            visible={showDateTimePicker}
-            value={occurredAt}
-            accentColor={accentColor}
-            onConfirm={(ts) => {
-              setOccurredAt(ts);
-              setShowDateTimePicker(false);
-            }}
-            onClose={() => setShowDateTimePicker(false)}
-          />
         </View>
-      </View>
-    </Modal>
+    </QuickModal>
   );
 }
 
@@ -1008,8 +1153,11 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.bgCard,
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
-    maxHeight: '93%',
+    flexShrink: 1,
     overflow: 'hidden',
+  },
+  sheetWrap: {
+    maxHeight: '93%',
   },
   topBar: {
     flexDirection: 'row',
@@ -1291,6 +1439,21 @@ const styles = StyleSheet.create({
     color: COLORS.textSecondary,
     marginBottom: 8,
   },
+  transferCatTitle: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: COLORS.textMuted,
+    marginBottom: 4,
+  },
+  accGroup: {
+    marginBottom: 6,
+  },
+  accGroupTitle: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: COLORS.textMuted,
+    marginBottom: 4,
+  },
   accountChipsWrap: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -1315,6 +1478,38 @@ const styles = StyleSheet.create({
   },
   accSelectChipTextActive: {
     color: COLORS.textInverse,
+  },
+  merchantInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  merchantInput: {
+    flex: 1,
+    backgroundColor: COLORS.bgCard,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: 13,
+    color: COLORS.textPrimary,
+  },
+  merchantClearBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+  },
+  merchantClearText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.textMuted,
+  },
+  merchantPillActive: {
+    backgroundColor: COLORS.accentSoft,
+    borderColor: COLORS.accent,
+  },
+  merchantPillTextActive: {
+    color: COLORS.accent,
   },
   metaPillsRow: {
     flexDirection: 'row',

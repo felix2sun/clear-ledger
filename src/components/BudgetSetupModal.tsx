@@ -13,6 +13,7 @@ import { resolveWritableLedgerId } from '../engine/ledgerEngine';
 import { ledgerActions } from '../store/ledgerStore';
 import { LedgerSnapshot } from '../types/ledger';
 import { centsToPlainInput, formatCents, yuanToCents } from '../utils/money';
+import { AutoFocusTextInput, useKeyboardHeight } from './AutoFocusTextInput';
 import { ToastBanner } from './ConfirmDialog';
 
 export interface BudgetSetupModalProps {
@@ -47,6 +48,7 @@ export function BudgetSetupModal({
   const [toast, setToast] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(
     null
   );
+  const keyboardHeight = useKeyboardHeight(visible);
 
   const loadForLedger = (lid: string) => {
     setTargetLedgerId(lid);
@@ -119,7 +121,7 @@ export function BudgetSetupModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={styles.backdrop}>
+      <View style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}>
         <Pressable style={styles.backdropTouch} onPress={onClose} />
         <View style={styles.sheet}>
           <View style={styles.header}>
@@ -177,7 +179,8 @@ export function BudgetSetupModal({
               <Text style={styles.cardHint}>
                 留空或填 0 表示取消总预算限制。达到 80% 时橙色提醒，超过 100% 时红色超支预警。
               </Text>
-              <TextInput
+              <AutoFocusTextInput
+                focusWhen={visible}
                 style={styles.totalInput}
                 value={totalInput}
                 onChangeText={setTotalInput}

@@ -1,14 +1,15 @@
 import { StatusBar } from 'expo-status-bar';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Modal,
   Platform,
   Pressable,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
-import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaProvider, SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ToastBanner } from './src/components/ConfirmDialog';
 import { BatchOcrReviewModal } from './src/components/BatchOcrReviewModal';
 import { BudgetSetupModal } from './src/components/BudgetSetupModal';
@@ -18,6 +19,7 @@ import { ReimbursementModal } from './src/components/ReimbursementModal';
 import { COLORS } from './src/constants/theme';
 import { pickAndRecognizeScreenshots } from './src/ocr/ocrService';
 import { ParsedReceiptDraft } from './src/ocr/receiptParser';
+import { AccountTransactionsScreen } from './src/screens/AccountTransactionsScreen';
 import { AssetsScreen } from './src/screens/AssetsScreen';
 import { ManageScreen, ManageSectionKey } from './src/screens/ManageScreen';
 import { ReportsScreen } from './src/screens/ReportsScreen';
@@ -28,12 +30,15 @@ import { ALL_LEDGERS_VIEW_ID, DEFAULT_LEDGER_ID, Transaction } from './src/types
 type MainTab = 'transactions' | 'reports' | 'assets' | 'manage';
 
 function MainAppContent() {
+  const insets = useSafeAreaInsets();
   const { ready, snapshot, error, autoRecurringNotice } = useLedgerStore();
   const [activeTab, setActiveTab] = useState<MainTab>('transactions');
+  const [viewingAccountId, setViewingAccountId] = useState<string | null>(null);
 
   // 全局弹层控制：记一笔 / 编辑账单 / 待报销核销 / 截图识别 / 账本切换 / 预算配置
   const [showRecordModal, setShowRecordModal] = useState(false);
   const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [recordDate, setRecordDate] = useState<number | null>(null);
   const [prefillDraft, setPrefillDraft] = useState<ParsedReceiptDraft | null>(null);
   const [showReimburseModal, setShowReimburseModal] = useState(false);
   const [showLedgerSwitcher, setShowLedgerSwitcher] = useState(false);
@@ -43,6 +48,7 @@ function MainAppContent() {
   const [batchDrafts, setBatchDrafts] = useState<ParsedReceiptDraft[]>([]);
   const [showOcrSetupGuide, setShowOcrSetupGuide] = useState(false);
   const [ocrRecognizingText, setOcrRecognizingText] = useState<string | null>(null);
+  const ocrAbortRef = useRef<AbortController | null>(null);
   const [manageInitialSection, setManageInitialSection] = useState<ManageSectionKey | undefined>(
     undefined
   );
@@ -71,16 +77,36 @@ function MainAppContent() {
     setTimeout(() => setGlobalToast(null), 2600);
   };
 
+  const handleCancelScreenshotOcr = () => {
+    ocrAbortRef.current?.abort();
+    ocrAbortRef.current = null;
+    setOcrRecognizingText(null);
+    triggerGlobalToast('已中断识图', 'info');
+  };
+
   const handleLaunchScreenshotOcr = async () => {
+    ocrAbortRef.current?.abort();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    ocrAbortRef.current = controller;
+
     try {
-      const res = await pickAndRecognizeScreenshots(snapshot, (done, total) => {
-        if (total > 0) {
-          setOcrRecognizingText(`正在识别截图 (${Math.min(done + 1, total)}/${total})...`);
-        }
-      });
+      const res = await pickAndRecognizeScreenshots(
+        snapshot,
+        (done, total) => {
+          if (controller?.signal.aborted) return;
+          if (total > 0) {
+            setOcrRecognizingText(`正在识别截图 (${Math.min(done + 1, total)}/${total})...`);
+          }
+        },
+        controller?.signal
+      );
+
+      if (ocrAbortRef.current === controller) {
+        ocrAbortRef.current = null;
+      }
       setOcrRecognizingText(null);
 
-      if (res.canceled) {
+      if (res.canceled || controller?.signal.aborted) {
         return;
       }
 
@@ -96,6 +122,12 @@ function MainAppContent() {
         setEditingTx(null);
         setPrefillDraft(res.drafts[0]!);
         setShowRecordModal(true);
+        if (res.errors.length > 0) {
+          triggerGlobalToast(
+            `已识别 1 张，另有 ${res.errors.length} 张失败：${res.errors[0]}`,
+            'error'
+          );
+        }
         return;
       }
 
@@ -104,6 +136,12 @@ function MainAppContent() {
         setShowOcrSetupGuide(false);
         setBatchDrafts(res.drafts);
         setShowBatchOcrModal(true);
+        if (res.errors.length > 0) {
+          triggerGlobalToast(
+            `成功识别 ${res.drafts.length} 张，${res.errors.length} 张失败：${res.errors[0]}`,
+            'error'
+          );
+        }
         return;
       }
 
@@ -175,6 +213,7 @@ function MainAppContent() {
                 pressed && { opacity: 0.78 },
               ]}
               onPress={() => {
+                setRecordDate(null);
                 setEditingTx(null);
                 setPrefillDraft(null);
                 setShowRecordModal(true);
@@ -188,7 +227,6 @@ function MainAppContent() {
           </View>
         </View>
 
-        {ocrRecognizingText && <ToastBanner message={ocrRecognizingText} type="info" />}
         {error && <ToastBanner message={error} type="error" />}
         {globalToast && <ToastBanner message={globalToast} type={globalToastType} />}
 
@@ -199,7 +237,8 @@ function MainAppContent() {
               snapshot={snapshot}
               externalFilterAccountId={jumpFilterAccountId}
               onClearExternalFilterAccount={() => setJumpFilterAccountId(null)}
-              onOpenNewRecord={() => {
+              onOpenNewRecord={(ts) => {
+                setRecordDate(ts ?? null);
                 setEditingTx(null);
                 setPrefillDraft(null);
                 setShowRecordModal(true);
@@ -225,27 +264,51 @@ function MainAppContent() {
             />
           )}
 
-          {activeTab === 'assets' && (
-            <AssetsScreen
-              snapshot={snapshot}
-              onViewAccountTransactions={(accId) => {
-                setJumpFilterAccountId(accId);
-                setActiveTab('transactions');
-              }}
-              onOpenReimbursementModal={() => setShowReimburseModal(true)}
-            />
-          )}
+          {activeTab === 'assets' &&
+            (viewingAccountId ? (
+              <AccountTransactionsScreen
+                snapshot={snapshot}
+                accountId={viewingAccountId}
+                onBack={() => setViewingAccountId(null)}
+                onEditTransaction={(tx) => {
+                  setEditingTx(tx);
+                  setPrefillDraft(null);
+                  setShowRecordModal(true);
+                }}
+              />
+            ) : (
+              <AssetsScreen
+                snapshot={snapshot}
+                onViewAccountTransactions={(accId) => {
+                  setViewingAccountId(accId);
+                }}
+                onOpenReimbursementModal={() => setShowReimburseModal(true)}
+              />
+            ))}
 
           {activeTab === 'manage' && (
             <ManageScreen snapshot={snapshot} initialSection={manageInitialSection} />
           )}
         </View>
 
-        {/* 底部导航栏（含醒目中间“+ 记一笔”主按钮） */}
-        <View style={styles.tabBar}>
+        {/* 底部导航栏（含醒目中间“+ 记一笔”主按钮，动态适配系统底部安全区避免与导航条重叠） */}
+        <View
+          style={[
+            styles.tabBar,
+            {
+              paddingBottom:
+                Platform.OS === 'web'
+                  ? 8
+                  : Math.max(insets.bottom, 12) + 6,
+            },
+          ]}
+        >
           <Pressable
             style={styles.tabItem}
-            onPress={() => setActiveTab('transactions')}
+            onPress={() => {
+              setViewingAccountId(null);
+              setActiveTab('transactions');
+            }}
           >
             <Text style={styles.tabIcon}>📒</Text>
             <Text
@@ -260,7 +323,10 @@ function MainAppContent() {
 
           <Pressable
             style={styles.tabItem}
-            onPress={() => setActiveTab('reports')}
+            onPress={() => {
+              setViewingAccountId(null);
+              setActiveTab('reports');
+            }}
           >
             <Text style={styles.tabIcon}>📊</Text>
             <Text
@@ -276,6 +342,7 @@ function MainAppContent() {
           <Pressable
             style={styles.fabButton}
             onPress={() => {
+              setRecordDate(null);
               setEditingTx(null);
               setPrefillDraft(null);
               setShowRecordModal(true);
@@ -287,7 +354,10 @@ function MainAppContent() {
 
           <Pressable
             style={styles.tabItem}
-            onPress={() => setActiveTab('assets')}
+            onPress={() => {
+              setViewingAccountId(null);
+              setActiveTab('assets');
+            }}
           >
             <Text style={styles.tabIcon}>💼</Text>
             <Text
@@ -299,7 +369,10 @@ function MainAppContent() {
 
           <Pressable
             style={styles.tabItem}
-            onPress={() => setActiveTab('manage')}
+            onPress={() => {
+              setViewingAccountId(null);
+              setActiveTab('manage');
+            }}
           >
             <Text style={styles.tabIcon}>⚙️</Text>
             <Text
@@ -316,11 +389,14 @@ function MainAppContent() {
           snapshot={snapshot}
           editingTransaction={editingTx}
           prefillDraft={prefillDraft}
+          initialOccurredAt={recordDate}
+          initialAccountId={activeTab === 'assets' ? viewingAccountId : null}
           onTriggerOcr={handleLaunchScreenshotOcr}
           onClose={() => {
             setShowRecordModal(false);
             setEditingTx(null);
             setPrefillDraft(null);
+            setRecordDate(null);
           }}
           onSaved={(msg) => triggerGlobalToast(msg)}
         />
@@ -359,6 +435,43 @@ function MainAppContent() {
           onClose={() => setShowLedgerSwitcher(false)}
           onSwitched={(msg) => triggerGlobalToast(msg, 'info')}
         />
+
+        {/* 识图进行中居中小型弹框（支持点击关闭按钮中断识图） */}
+        <Modal
+          visible={ocrRecognizingText !== null}
+          transparent
+          animationType="fade"
+          onRequestClose={handleCancelScreenshotOcr}
+        >
+          <View style={styles.ocrProgressBackdrop}>
+            <View style={styles.ocrProgressCard}>
+              <Pressable
+                style={({ pressed }) => [
+                  styles.ocrProgressCloseBtn,
+                  pressed && { opacity: 0.65 },
+                ]}
+                hitSlop={10}
+                onPress={handleCancelScreenshotOcr}
+              >
+                <Text style={styles.ocrProgressCloseText}>✕</Text>
+              </Pressable>
+
+              <ActivityIndicator size="large" color={COLORS.accent} />
+              <Text style={styles.ocrProgressTitle}>正在识别图片</Text>
+              <Text style={styles.ocrProgressSub}>{ocrRecognizingText}</Text>
+
+              <Pressable
+                style={({ pressed }) => [
+                  styles.ocrProgressCancelBtn,
+                  pressed && { opacity: 0.78 },
+                ]}
+                onPress={handleCancelScreenshotOcr}
+              >
+                <Text style={styles.ocrProgressCancelText}>取消识图</Text>
+              </Pressable>
+            </View>
+          </View>
+        </Modal>
 
         {/* 月度总预算与分类预算配置弹窗 */}
         <BudgetSetupModal
@@ -409,9 +522,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingLeft: 18,
-    paddingRight: 18,
-    paddingVertical: 12,
+    paddingLeft: 12,
+    paddingRight: 12,
+    paddingVertical: 6,
     backgroundColor: COLORS.bgCard,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.divider,
@@ -423,8 +536,8 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     backgroundColor: COLORS.primarySoft,
     paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 12,
+    paddingVertical: 4,
+    borderRadius: 10,
     gap: 4,
   },
   ledgerSwitcherText: {
@@ -453,7 +566,7 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.accentSoft,
     paddingLeft: 11,
     paddingRight: 13,
-    paddingVertical: 7,
+    paddingVertical: 4,
     minWidth: 72,
     borderRadius: 12,
   },
@@ -472,7 +585,7 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.primarySoft,
     paddingLeft: 13,
     paddingRight: 15,
-    paddingVertical: 7,
+    paddingVertical: 4,
     minWidth: 86,
     borderRadius: 12,
     gap: 3,
@@ -498,8 +611,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-around',
     backgroundColor: COLORS.bgCard,
-    paddingTop: 8,
-    paddingBottom: Platform.OS === 'ios' ? 22 : 12,
+    paddingTop: 6,
+    paddingBottom: 12,
     paddingHorizontal: 8,
     borderTopWidth: 1,
     borderTopColor: COLORS.border,
@@ -511,13 +624,13 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
   },
   tabIcon: {
-    fontSize: 19,
+    fontSize: 17,
   },
   tabLabel: {
     fontSize: 11,
     fontWeight: '600',
     color: COLORS.textMuted,
-    marginTop: 2,
+    marginTop: 0,
   },
   tabLabelActive: {
     color: COLORS.textPrimary,
@@ -525,9 +638,9 @@ const styles = StyleSheet.create({
   },
   fabButton: {
     backgroundColor: COLORS.primary,
-    paddingHorizontal: 16,
-    paddingVertical: 8,
-    borderRadius: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 5,
+    borderRadius: 14,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
@@ -545,5 +658,66 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: COLORS.textInverse,
     paddingRight: 2,
+  },
+  ocrProgressBackdrop: {
+    flex: 1,
+    backgroundColor: COLORS.bgOverlay,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+  },
+  ocrProgressCard: {
+    width: 264,
+    backgroundColor: COLORS.bgCard,
+    borderRadius: 20,
+    paddingHorizontal: 22,
+    paddingTop: 28,
+    paddingBottom: 18,
+    alignItems: 'center',
+    gap: 8,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 8 },
+    shadowOpacity: 0.16,
+    shadowRadius: 20,
+    elevation: 10,
+  },
+  ocrProgressCloseBtn: {
+    position: 'absolute',
+    top: 10,
+    right: 10,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: COLORS.bgMuted,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ocrProgressCloseText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.textSecondary,
+  },
+  ocrProgressTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+    marginTop: 4,
+  },
+  ocrProgressSub: {
+    fontSize: 13,
+    color: COLORS.textSecondary,
+    textAlign: 'center',
+  },
+  ocrProgressCancelBtn: {
+    marginTop: 8,
+    paddingHorizontal: 20,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: COLORS.primarySoft,
+  },
+  ocrProgressCancelText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
   },
 });

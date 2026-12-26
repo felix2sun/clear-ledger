@@ -11,8 +11,20 @@ import java.io.File
 import kotlin.math.abs
 
 class NativeOcrModule : Module() {
+  private val recognizer by lazy {
+    TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+  }
+
   override fun definition() = ModuleDefinition {
     Name("NativeOcr")
+
+    OnDestroy {
+      try {
+        recognizer.close()
+      } catch (_: Exception) {
+        // ignore
+      }
+    }
 
     AsyncFunction("recognizeText") { imageUri: String, promise: Promise ->
       val context = appContext.reactContext
@@ -29,12 +41,10 @@ class NativeOcrModule : Module() {
         }
 
         val inputImage = InputImage.fromFilePath(context, parsedUri)
-        val imgWidth = inputImage.width.toDouble().coerceAtLeast(1.0)
-        val imgHeight = inputImage.height.toDouble().coerceAtLeast(1.0)
-
-        val recognizer = TextRecognition.getClient(
-          ChineseTextRecognizerOptions.Builder().build()
-        )
+        // ML Kit 的 boundingBox 处于旋转校正后的正向坐标系中，当旋转角为 90/270 时需交换宽高
+        val isRotated = inputImage.rotationDegrees == 90 || inputImage.rotationDegrees == 270
+        val imgWidth = (if (isRotated) inputImage.height else inputImage.width).toDouble().coerceAtLeast(1.0)
+        val imgHeight = (if (isRotated) inputImage.width else inputImage.height).toDouble().coerceAtLeast(1.0)
 
         recognizer.process(inputImage)
           .addOnSuccessListener { visionText ->
@@ -72,7 +82,6 @@ class NativeOcrModule : Module() {
             }
 
             val fullText = sortedLines.joinToString("\n") { it["text"] as String }
-            recognizer.close()
 
             promise.resolve(
               mapOf(
@@ -83,7 +92,6 @@ class NativeOcrModule : Module() {
             )
           }
           .addOnFailureListener { e ->
-            recognizer.close()
             promise.reject("ERR_MLKIT_OCR", e.localizedMessage ?: "ML Kit 识别失败", e)
           }
       } catch (e: Exception) {

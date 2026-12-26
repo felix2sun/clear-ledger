@@ -17,6 +17,7 @@ import {
   LedgerBook,
   LedgerSnapshot,
 } from '../types/ledger';
+import { AutoFocusTextInput, useKeyboardHeight } from './AutoFocusTextInput';
 import { ConfirmDialog, ToastBanner } from './ConfirmDialog';
 
 export interface LedgerSwitcherModalProps {
@@ -58,6 +59,7 @@ export function LedgerSwitcherModal({
   const [toast, setToast] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(
     null
   );
+  const keyboardHeight = useKeyboardHeight(visible);
 
   const showToast = (text: string, type: 'info' | 'error' | 'success' = 'info') => {
     setToast({ text, type });
@@ -102,7 +104,7 @@ export function LedgerSwitcherModal({
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <View style={styles.backdrop}>
+      <View style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}>
         <Pressable style={styles.backdropTouch} onPress={onClose} />
         <View style={styles.sheet}>
           <View style={styles.header}>
@@ -210,7 +212,8 @@ export function LedgerSwitcherModal({
                 <Text style={styles.formTitle}>
                   {editingBook ? `编辑账本「${editingBook.name}」` : '新建账本'}
                 </Text>
-                <TextInput
+                <AutoFocusTextInput
+                  focusWhen={visible && showForm}
                   style={styles.input}
                   value={nameInput}
                   onChangeText={setNameInput}

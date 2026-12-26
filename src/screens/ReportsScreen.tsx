@@ -7,12 +7,16 @@ import {
   Text,
   View,
 } from 'react-native';
+import { MonthCalendar, DayTotal } from '../components/MonthCalendar';
+import { YearCalendar } from '../components/YearCalendar';
 import { DonutChart, DonutSlice, TrendBarChart, TrendMetricMode } from '../components/ReportCharts';
 import { COLORS } from '../constants/theme';
 import { getCategoryDisplayPath } from '../engine/ledgerEngine';
 import {
+  computeMerchantReport,
   computePeriodReport,
   computeTagSpecialReport,
+  MerchantStatItem,
   PrimaryCategoryStatItem,
   ReportPeriod,
   TagStatItem,
@@ -42,13 +46,17 @@ export function ReportsScreen({
   const [trendMetric, setTrendMetric] = useState<TrendMetricMode>('expense');
   const [selectedTrendIdx, setSelectedTrendIdx] = useState<number | null>(null);
 
-  // 底部面板：分类构成 vs 预算监控 vs 标签专项
-  const [analysisTab, setAnalysisTab] = useState<'category' | 'budget' | 'tag'>('category');
+  // 底部面板：分类构成 vs 预算监控 vs 标签专项 vs 商户统计
+  const [analysisTab, setAnalysisTab] = useState<'category' | 'budget' | 'tag' | 'merchant'>('category');
   const [categoryDirection, setCategoryDirection] = useState<'expense' | 'income'>('expense');
   const [selectedDonutCatId, setSelectedDonutCatId] = useState<string | null>(null);
 
   // 标签专项范围：全量跨月累计 vs 仅当前周期
   const [tagScope, setTagScope] = useState<'all_time' | 'current_period'>('all_time');
+  // 商户统计范围：全量跨月累计 vs 仅当前周期（与标签专项一致）
+  const [merchantScope, setMerchantScope] = useState<'all_time' | 'current_period'>('all_time');
+  const [drillMerchantName, setDrillMerchantName] = useState<string | null>(null);
+  const [merchantDrillSortBy, setMerchantDrillSortBy] = useState<'amount' | 'time'>('amount');
 
   // 一级分类下钻弹窗状态
   const [drillCatId, setDrillCatId] = useState<string | null>(null);
@@ -89,6 +97,24 @@ export function ReportsScreen({
     [snapshot, tagScope, period, activeLedgerId]
   );
 
+  const merchantStats: MerchantStatItem[] = useMemo(
+    () =>
+      computeMerchantReport(
+        snapshot,
+        merchantScope === 'all_time' ? null : period,
+        activeLedgerId
+      ),
+    [snapshot, merchantScope, period, activeLedgerId]
+  );
+
+  const drillMerchant: MerchantStatItem | null = useMemo(
+    () =>
+      drillMerchantName
+        ? merchantStats.find((m) => m.merchant === drillMerchantName) ?? null
+        : null,
+    [drillMerchantName, merchantStats]
+  );
+
   const handleShiftPeriod = (offset: number) => {
     setSelectedTrendIdx(null);
     setSelectedDonutCatId(null);
@@ -100,6 +126,9 @@ export function ReportsScreen({
       setYear((y) => y + offset);
     }
   };
+
+  const [showPicker, setShowPicker] = useState(false);
+  const [pickerYear, setPickerYear] = useState(nowYm.year);
 
   const handleResetToNow = () => {
     const cur = getYearMonth(Date.now());
@@ -113,6 +142,16 @@ export function ReportsScreen({
 
   const activeCategoryTotal =
     categoryDirection === 'expense' ? report.totalExpense : report.totalIncome;
+
+  const calendarDayTotals = useMemo(() => {
+    const map = new Map<string, DayTotal>();
+    if (periodMode !== 'month') return map;
+    report.trendBuckets.forEach((b, i) => {
+      const key = `${year}-${String(month).padStart(2, '0')}-${String(i + 1).padStart(2, '0')}`;
+      map.set(key, { expense: b.expense, income: b.income });
+    });
+    return map;
+  }, [report, periodMode, year, month]);
 
   const donutSlices: DonutSlice[] = useMemo(
     () =>
@@ -148,6 +187,82 @@ export function ReportsScreen({
 
   return (
     <View style={styles.screen}>
+      <Modal
+        visible={showPicker}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowPicker(false)}
+      >
+        <Pressable style={styles.pkBackdrop} onPress={() => setShowPicker(false)}>
+          <Pressable style={styles.pkSheet} onPress={() => {}}>
+            {periodMode === 'month' ? (
+              <>
+                <View style={styles.pkYearRow}>
+                  <Pressable style={styles.stepArrow} onPress={() => setPickerYear((y) => y - 1)}>
+                    <Text style={styles.stepArrowText}>‹</Text>
+                  </Pressable>
+                  <Text style={styles.periodTitle}>{pickerYear}年</Text>
+                  <Pressable style={styles.stepArrow} onPress={() => setPickerYear((y) => y + 1)}>
+                    <Text style={styles.stepArrowText}>›</Text>
+                  </Pressable>
+                </View>
+                <View style={styles.pkGrid}>
+                  {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => {
+                    const active = pickerYear === year && m === month;
+                    return (
+                      <Pressable
+                        key={m}
+                        style={[styles.pkCell, active && styles.pkCellActive]}
+                        onPress={() => {
+                          setYear(pickerYear);
+                          setMonth(m);
+                          setSelectedTrendIdx(null);
+                          setShowPicker(false);
+                        }}
+                      >
+                        <Text style={[styles.pkCellText, active && styles.pkCellTextActive]}>
+                          {m}月
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              </>
+            ) : (
+              <View style={styles.pkGrid}>
+                {Array.from({ length: 12 }, (_, i) => nowYm.year - 8 + i).map((y) => {
+                  const active = y === year;
+                  return (
+                    <Pressable
+                      key={y}
+                      style={[styles.pkCell, active && styles.pkCellActive]}
+                      onPress={() => {
+                        setYear(y);
+                        setSelectedTrendIdx(null);
+                        setShowPicker(false);
+                      }}
+                    >
+                      <Text style={[styles.pkCellText, active && styles.pkCellTextActive]}>
+                        {y}年
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            )}
+            <Pressable
+              style={styles.pkNowBtn}
+              onPress={() => {
+                handleResetToNow();
+                setShowPicker(false);
+              }}
+            >
+              <Text style={styles.pkNowText}>回到本{periodMode === 'month' ? '月' : '年'}</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         {/* 1. 顶部周期切换与收支总览卡 */}
         <View style={styles.overviewCard}>
@@ -191,9 +306,14 @@ export function ReportsScreen({
               <Pressable style={styles.stepArrow} onPress={() => handleShiftPeriod(-1)}>
                 <Text style={styles.stepArrowText}>‹</Text>
               </Pressable>
-              <Pressable onPress={handleResetToNow}>
+              <Pressable
+                onPress={() => {
+                  setPickerYear(year);
+                  setShowPicker(true);
+                }}
+              >
                 <Text style={styles.periodTitle}>
-                  {periodMode === 'month' ? `${year}年${month}月` : `${year}年`}
+                  {periodMode === 'month' ? `${year}年${month}月` : `${year}年`} ▾
                 </Text>
               </Pressable>
               <Pressable style={styles.stepArrow} onPress={() => handleShiftPeriod(1)}>
@@ -260,6 +380,32 @@ export function ReportsScreen({
           </View>
         </View>
 
+        {/* 月历 / 年历：每天（每月）收支金额 */}
+        <View style={styles.card}>
+          <View style={styles.cardHeaderRow}>
+            <Text style={styles.cardTitle}>
+              {periodMode === 'month' ? `${month}月日历` : `${year}年 12个月`}
+            </Text>
+          </View>
+          {periodMode === 'month' ? (
+            <MonthCalendar
+              year={year}
+              month={month}
+              dayTotals={calendarDayTotals}
+              onSelectDay={() => {}}
+            />
+          ) : (
+            <YearCalendar
+              monthTotals={report.trendBuckets.map((b) => ({ expense: b.expense, income: b.income }))}
+              currentMonth={year === nowYm.year ? nowYm.month : null}
+              onSelectMonth={(m) => {
+                setPeriodMode('month');
+                setMonth(m);
+              }}
+            />
+          )}
+        </View>
+
         {/* 2. 月/年收支趋势图卡 */}
         <View style={styles.card}>
           <View style={styles.cardHeaderRow}>
@@ -309,48 +455,64 @@ export function ReportsScreen({
             ]}
             onPress={() => setAnalysisTab('category')}
           >
-            <Text
+              <Text
+                style={[
+                  styles.analysisSwitchText,
+                  analysisTab === 'category' && styles.analysisSwitchTextActive,
+                ]}
+              >
+                分类
+              </Text>
+            </Pressable>
+            <Pressable
               style={[
-                styles.analysisSwitchText,
-                analysisTab === 'category' && styles.analysisSwitchTextActive,
+                styles.analysisSwitchBtn,
+                analysisTab === 'budget' && styles.analysisSwitchBtnActive,
               ]}
+              onPress={() => setAnalysisTab('budget')}
             >
-              🍩 分类排行
-            </Text>
-          </Pressable>
-          <Pressable
-            style={[
-              styles.analysisSwitchBtn,
-              analysisTab === 'budget' && styles.analysisSwitchBtnActive,
-            ]}
-            onPress={() => setAnalysisTab('budget')}
-          >
-            <Text
+              <Text
+                style={[
+                  styles.analysisSwitchText,
+                  analysisTab === 'budget' && styles.analysisSwitchTextActive,
+                ]}
+              >
+                预算
+              </Text>
+            </Pressable>
+            <Pressable
               style={[
-                styles.analysisSwitchText,
-                analysisTab === 'budget' && styles.analysisSwitchTextActive,
+                styles.analysisSwitchBtn,
+                analysisTab === 'tag' && styles.analysisSwitchBtnActive,
               ]}
+              onPress={() => setAnalysisTab('tag')}
             >
-              🎯 预算监控
-            </Text>
-          </Pressable>
-          <Pressable
-            style={[
-              styles.analysisSwitchBtn,
-              analysisTab === 'tag' && styles.analysisSwitchBtnActive,
-            ]}
-            onPress={() => setAnalysisTab('tag')}
-          >
-            <Text
+              <Text
+                style={[
+                  styles.analysisSwitchText,
+                  analysisTab === 'tag' && styles.analysisSwitchTextActive,
+                ]}
+              >
+                #标签
+              </Text>
+            </Pressable>
+            <Pressable
               style={[
-                styles.analysisSwitchText,
-                analysisTab === 'tag' && styles.analysisSwitchTextActive,
+                styles.analysisSwitchBtn,
+                analysisTab === 'merchant' && styles.analysisSwitchBtnActive,
               ]}
+              onPress={() => setAnalysisTab('merchant')}
             >
-              🏷️ #标签专项
-            </Text>
-          </Pressable>
-        </View>
+              <Text
+                style={[
+                  styles.analysisSwitchText,
+                  analysisTab === 'merchant' && styles.analysisSwitchTextActive,
+                ]}
+              >
+                商户
+              </Text>
+            </Pressable>
+          </View>
 
         {analysisTab === 'category' ? (
           <View style={styles.card}>
@@ -621,7 +783,7 @@ export function ReportsScreen({
               </View>
             )}
           </View>
-        ) : (
+        ) : analysisTab === 'tag' ? (
           <View style={styles.card}>
             <View style={styles.cardHeaderRow}>
               <View>
@@ -766,6 +928,152 @@ export function ReportsScreen({
               </View>
             )}
           </View>
+        ) : (
+          /* 商户统计（与标签专项保持一致的结构与口径） */
+          <View style={styles.card}>
+            <View style={styles.cardHeaderRow}>
+              <Text style={styles.cardTitle}>商户统计</Text>
+              <View style={styles.miniTabs}>
+                <Pressable
+                  style={[
+                    styles.miniTabBtn,
+                    merchantScope === 'all_time' && styles.miniTabBtnActive,
+                  ]}
+                  onPress={() => setMerchantScope('all_time')}
+                >
+                  <Text
+                    style={[
+                      styles.miniTabText,
+                      merchantScope === 'all_time' && styles.miniTabTextActive,
+                    ]}
+                  >
+                    全部累计
+                  </Text>
+                </Pressable>
+                <Pressable
+                  style={[
+                    styles.miniTabBtn,
+                    merchantScope === 'current_period' && styles.miniTabBtnActive,
+                  ]}
+                  onPress={() => setMerchantScope('current_period')}
+                >
+                  <Text
+                    style={[
+                      styles.miniTabText,
+                      merchantScope === 'current_period' && styles.miniTabTextActive,
+                    ]}
+                  >
+                    当前{periodMode === 'month' ? '月' : '年'}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+
+            {merchantStats.every((m) => m.totalCount === 0) ? (
+              <View style={styles.emptyTagBox}>
+                <Text style={{ fontSize: 30, marginBottom: 6 }}>🏪</Text>
+                <Text style={styles.emptyTagTitle}>暂无带商户的账单数据</Text>
+                <Text style={styles.emptyTagDesc}>
+                  在「记一笔」时选择或输入商户，即可在此查看跨分类商户专项开销汇总。
+                </Text>
+              </View>
+            ) : (
+              <View style={styles.tagCardsCol}>
+                {merchantStats.map((m) => (
+                  <Pressable
+                    key={m.merchant}
+                    style={({ pressed }) => [
+                      styles.tagStatCard,
+                      pressed && { backgroundColor: '#F1F5F9' },
+                    ]}
+                    onPress={() => {
+                      if (m.totalCount > 0) {
+                        setDrillMerchantName(m.merchant);
+                        setMerchantDrillSortBy('amount');
+                      }
+                    }}
+                  >
+                    <View style={styles.tagStatTop}>
+                      <View style={styles.tagTitleGroup}>
+                        <View
+                          style={[
+                            styles.tagBadgeLarge,
+                            { backgroundColor: COLORS.accentSoft },
+                          ]}
+                        >
+                          <Text style={[styles.tagBadgeLargeText, { color: COLORS.accent }]}>
+                            🏪 {m.merchant}
+                          </Text>
+                        </View>
+                        <Text style={styles.tagCountLabel}>{m.totalCount} 笔账单</Text>
+                      </View>
+
+                      <View style={styles.tagRightCol}>
+                        <Text style={styles.tagExpenseVal}>
+                          净支出 ¥{formatCents(m.expenseAmount)}
+                        </Text>
+                        {m.totalCount > 0 && (
+                          <Text style={styles.tagDetailLink}>专项明细 ›</Text>
+                        )}
+                      </View>
+                    </View>
+
+                    {(m.reimbursableAmount > 0 || m.incomeAmount > 0) && (
+                      <View style={styles.tagExtraPills}>
+                        {m.reimbursableAmount > 0 && (
+                          <View
+                            style={[
+                              styles.extraTagPill,
+                              { backgroundColor: COLORS.reimburseSoft },
+                            ]}
+                          >
+                            <Text style={[styles.extraTagPillText, { color: COLORS.reimburse }]}>
+                              含可报销垫付 ¥{formatCents(m.reimbursableAmount)}
+                            </Text>
+                          </View>
+                        )}
+                        {m.incomeAmount > 0 && (
+                          <View
+                            style={[
+                              styles.extraTagPill,
+                              { backgroundColor: COLORS.incomeSoft },
+                            ]}
+                          >
+                            <Text style={[styles.extraTagPillText, { color: COLORS.income }]}>
+                              关联收入 +¥{formatCents(m.incomeAmount)}
+                            </Text>
+                          </View>
+                        )}
+                      </View>
+                    )}
+
+                    {m.categoryBreakdown.length > 0 && (
+                      <View style={styles.tagCompositionWrap}>
+                        <View style={styles.stackedBar}>
+                          {m.categoryBreakdown.map((slice) => (
+                            <View
+                              key={slice.primaryCategoryId}
+                              style={{
+                                flex: Math.max(0.04, slice.ratio),
+                                backgroundColor: slice.color,
+                                height: '100%',
+                              }}
+                            />
+                          ))}
+                        </View>
+                        <Text style={styles.compositionLegendText} numberOfLines={1}>
+                          {m.categoryBreakdown
+                            .slice(0, 3)
+                            .map((s) => `${s.name} ${(s.ratio * 100).toFixed(0)}%`)
+                            .join(' · ')}
+                        </Text>
+                      </View>
+                    )}
+                  </Pressable>
+                ))}
+              </View>
+            )}
+          </View>
         )}
       </ScrollView>
 
@@ -869,7 +1177,7 @@ export function ReportsScreen({
                                   style={[styles.subColorDot, { backgroundColor: sub.color }]}
                                 />
                                 <Text style={styles.subRankName}>
-                                  {sub.icon} {sub.name}
+                                  {sub.name}
                                 </Text>
                                 <Text style={styles.rankPctText}>
                                   {(sub.ratioInParent * 100).toFixed(1)}%
@@ -1158,25 +1466,222 @@ export function ReportsScreen({
           </View>
         </View>
       </Modal>
+
+      {/* ==================== 商户专项透视下钻弹层 ==================== */}
+      <Modal
+        visible={drillMerchant !== null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setDrillMerchantName(null)}
+      >
+        <View style={styles.backdrop}>
+          <Pressable style={styles.backdropTouch} onPress={() => setDrillMerchantName(null)} />
+          <View style={styles.drillSheet}>
+            {drillMerchant && (() => {
+              const merchantSlices: DonutSlice[] = drillMerchant.categoryBreakdown.map((s) => ({
+                id: s.primaryCategoryId,
+                name: s.name,
+                icon: s.icon,
+                amount: s.amount,
+                ratio: s.ratio,
+                color: s.color,
+              }));
+
+              const sortedMerchantEntries = [...drillMerchant.entries].sort((a, b) =>
+                merchantDrillSortBy === 'amount'
+                  ? b.netAmount - a.netAmount
+                  : b.transaction.occurredAt - a.transaction.occurredAt
+              );
+
+              return (
+                <>
+                  <View style={styles.drillHeader}>
+                    <View>
+                      <Text style={styles.drillTitle}>
+                        🏪 {drillMerchant.merchant} · 专项透视
+                      </Text>
+                      <Text style={styles.drillSub}>
+                        {merchantScope === 'all_time' ? '全部时间累计' : '当前周期'} · 共{' '}
+                        {drillMerchant.totalCount} 笔 · 个人净支出 ¥
+                        {formatCents(drillMerchant.expenseAmount)}
+                      </Text>
+                    </View>
+                    <Pressable onPress={() => setDrillMerchantName(null)}>
+                      <Text style={styles.closeBtnText}>关闭</Text>
+                    </Pressable>
+                  </View>
+
+                  <ScrollView
+                    contentContainerStyle={styles.drillScrollContent}
+                    showsVerticalScrollIndicator={false}
+                  >
+                    {merchantSlices.length > 0 && (
+                      <View style={styles.drillCard}>
+                        <Text style={styles.cardTitle}>该商户下的跨分类支出构成</Text>
+                        <DonutChart
+                          slices={merchantSlices}
+                          totalAmount={drillMerchant.expenseAmount}
+                          centerLabel={drillMerchant.merchant}
+                          selectedId={null}
+                          onSelectSlice={() => {}}
+                        />
+                      </View>
+                    )}
+
+                    <View style={styles.drillCard}>
+                      <View style={styles.cardHeaderRow}>
+                        <Text style={styles.cardTitle}>
+                          关联账单明细 ({sortedMerchantEntries.length})
+                        </Text>
+                        <View style={styles.miniTabs}>
+                          <Pressable
+                            style={[
+                              styles.miniTabBtn,
+                              merchantDrillSortBy === 'amount' && styles.miniTabBtnActive,
+                            ]}
+                            onPress={() => setMerchantDrillSortBy('amount')}
+                          >
+                            <Text
+                              style={[
+                                styles.miniTabText,
+                                merchantDrillSortBy === 'amount' && styles.miniTabTextActive,
+                              ]}
+                            >
+                              按金额
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            style={[
+                              styles.miniTabBtn,
+                              merchantDrillSortBy === 'time' && styles.miniTabBtnActive,
+                            ]}
+                            onPress={() => setMerchantDrillSortBy('time')}
+                          >
+                            <Text
+                              style={[
+                                styles.miniTabText,
+                                merchantDrillSortBy === 'time' && styles.miniTabTextActive,
+                              ]}
+                            >
+                              按时间
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+
+                      {sortedMerchantEntries.map((item) => {
+                        const acc = snapshot.accounts.find(
+                          (a) => a.id === item.transaction.accountId
+                        );
+                        const catInfo = getCategoryDisplayPath(
+                          snapshot.categories,
+                          item.transaction.categoryId
+                        );
+                        return (
+                          <Pressable
+                            key={item.transaction.id}
+                            style={styles.entryRow}
+                            onPress={() => {
+                              setDrillMerchantName(null);
+                              onEditTransaction?.(item.transaction);
+                            }}
+                          >
+                            <Text style={styles.entryIcon}>{catInfo.icon}</Text>
+                            <View style={styles.entryMiddle}>
+                              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                                <Text style={styles.entryTitle} numberOfLines={1}>
+                                  {catInfo.label}
+                                  {item.transaction.note ? ` · ${item.transaction.note}` : ''}
+                                </Text>
+                                {item.isReimbursableAdvance && (
+                                  <View
+                                    style={[
+                                      styles.extraTagPill,
+                                      { backgroundColor: COLORS.reimburseSoft },
+                                    ]}
+                                  >
+                                    <Text
+                                      style={[
+                                        styles.extraTagPillText,
+                                        { color: COLORS.reimburse },
+                                      ]}
+                                    >
+                                      可报销垫付
+                                    </Text>
+                                  </View>
+                                )}
+                              </View>
+                              <Text style={styles.entryMeta}>
+                                {formatDateTimeShort(item.transaction.occurredAt)} ·{' '}
+                                {acc?.name ?? '账户'}
+                              </Text>
+                            </View>
+                            <Text
+                              style={[
+                                styles.entryAmount,
+                                {
+                                  color: item.isReimbursableAdvance
+                                    ? COLORS.reimburse
+                                    : item.transaction.type === 'income'
+                                      ? COLORS.income
+                                      : COLORS.expense,
+                                },
+                              ]}
+                            >
+                              {item.transaction.type === 'income' ? '+' : '-'}¥
+                              {formatCents(item.netAmount)}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </ScrollView>
+                </>
+              );
+            })()}
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  pkBackdrop: {
+    flex: 1,
+    backgroundColor: COLORS.bgOverlay,
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+  },
+  pkSheet: { backgroundColor: COLORS.bgCard, borderRadius: 12, padding: 12, gap: 10 },
+  pkYearRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  pkGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  pkCell: {
+    width: '23.5%',
+    paddingVertical: 9,
+    borderRadius: 8,
+    alignItems: 'center',
+    backgroundColor: COLORS.bgMuted,
+  },
+  pkCellActive: { backgroundColor: COLORS.primary },
+  pkCellText: { fontSize: 14, fontWeight: '600', color: COLORS.textPrimary },
+  pkCellTextActive: { color: COLORS.textInverse },
+  pkNowBtn: { alignItems: 'center', paddingVertical: 8 },
+  pkNowText: { fontSize: 13, fontWeight: '600', color: COLORS.accent },
   screen: {
     flex: 1,
     backgroundColor: COLORS.bgCanvas,
   },
   scrollContent: {
-    padding: 16,
-    paddingBottom: 105,
-    gap: 13,
+    padding: 10,
+    paddingBottom: 68,
+    gap: 8,
   },
   overviewCard: {
     backgroundColor: COLORS.bgCard,
-    borderRadius: 20,
-    padding: 16,
-    gap: 14,
+    borderRadius: 12,
+    padding: 10,
+    gap: 9,
   },
   topControlRow: {
     flexDirection: 'row',
@@ -1190,8 +1695,8 @@ const styles = StyleSheet.create({
     padding: 3,
   },
   modeBtn: {
-    paddingHorizontal: 11,
-    paddingVertical: 5,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
     borderRadius: 9,
   },
   modeBtnActive: {
@@ -1209,7 +1714,7 @@ const styles = StyleSheet.create({
   periodStepper: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 5,
   },
   stepArrow: {
     width: 28,
@@ -1233,13 +1738,13 @@ const styles = StyleSheet.create({
   },
   kpiGrid: {
     flexDirection: 'row',
-    gap: 10,
+    gap: 6,
   },
   kpiBox: {
     flex: 1,
     backgroundColor: COLORS.bgMuted,
-    borderRadius: 14,
-    padding: 12,
+    borderRadius: 12,
+    padding: 8,
   },
   kpiLabel: {
     fontSize: 12,
@@ -1249,12 +1754,12 @@ const styles = StyleSheet.create({
   kpiMainVal: {
     fontSize: 20,
     fontWeight: '800',
-    marginTop: 5,
+    marginTop: 3,
   },
   subKpiRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingTop: 10,
+    paddingTop: 6,
     borderTopWidth: 1,
     borderTopColor: COLORS.divider,
   },
@@ -1279,9 +1784,9 @@ const styles = StyleSheet.create({
   },
   card: {
     backgroundColor: COLORS.bgCard,
-    borderRadius: 20,
-    padding: 16,
-    gap: 12,
+    borderRadius: 12,
+    padding: 10,
+    gap: 8,
   },
   cardHeaderRow: {
     flexDirection: 'row',
@@ -1306,8 +1811,8 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   miniTabBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+    paddingHorizontal: 6,
+    paddingVertical: 3,
     borderRadius: 7,
   },
   miniTabBtnActive: {
@@ -1325,12 +1830,12 @@ const styles = StyleSheet.create({
   analysisSwitchBar: {
     flexDirection: 'row',
     backgroundColor: '#E5E7EB',
-    borderRadius: 13,
+    borderRadius: 12,
     padding: 3,
   },
   analysisSwitchBtn: {
     flex: 1,
-    paddingVertical: 8,
+    paddingVertical: 5,
     borderRadius: 10,
     alignItems: 'center',
   },
@@ -1347,17 +1852,17 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   rankList: {
-    marginTop: 4,
+    marginTop: 3,
     borderTopWidth: 1,
     borderTopColor: COLORS.divider,
-    paddingTop: 12,
+    paddingTop: 8,
     gap: 2,
   },
   rankHeaderRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 8,
+    marginBottom: 5,
   },
   rankSectionTitle: {
     fontSize: 14,
@@ -1371,8 +1876,8 @@ const styles = StyleSheet.create({
   rankRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 10,
-    paddingHorizontal: 8,
+    paddingVertical: 6,
+    paddingHorizontal: 5,
     borderRadius: 12,
   },
   rankRowHighlighted: {
@@ -1384,11 +1889,11 @@ const styles = StyleSheet.create({
     borderRadius: 11,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 10,
+    marginRight: 6,
   },
   rankMiddle: {
     flex: 1,
-    gap: 6,
+    gap: 4,
   },
   rankTopLine: {
     flexDirection: 'row',
@@ -1398,7 +1903,7 @@ const styles = StyleSheet.create({
   rankNameWrap: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 4,
   },
   rankName: {
     fontSize: 14,
@@ -1432,17 +1937,17 @@ const styles = StyleSheet.create({
   drillChevron: {
     fontSize: 18,
     color: COLORS.textMuted,
-    marginLeft: 8,
+    marginLeft: 5,
   },
   emptyTagBox: {
     alignItems: 'center',
-    paddingVertical: 24,
-    paddingHorizontal: 12,
+    paddingVertical: 16,
+    paddingHorizontal: 8,
   },
   editBudgetBtn: {
     backgroundColor: COLORS.primary,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
     borderRadius: 10,
   },
   editBudgetBtnText: {
@@ -1452,9 +1957,9 @@ const styles = StyleSheet.create({
   },
   totalBudgetHero: {
     backgroundColor: COLORS.bgMuted,
-    borderRadius: 14,
-    padding: 13,
-    gap: 8,
+    borderRadius: 12,
+    padding: 8,
+    gap: 5,
   },
   emptyTagTitle: {
     fontSize: 14,
@@ -1466,16 +1971,16 @@ const styles = StyleSheet.create({
     lineHeight: 18,
     color: COLORS.textMuted,
     textAlign: 'center',
-    marginTop: 6,
+    marginTop: 4,
   },
   tagCardsCol: {
-    gap: 10,
+    gap: 6,
   },
   tagStatCard: {
     backgroundColor: COLORS.bgMuted,
-    borderRadius: 14,
-    padding: 13,
-    gap: 9,
+    borderRadius: 12,
+    padding: 8,
+    gap: 6,
   },
   tagStatTop: {
     flexDirection: 'row',
@@ -1485,11 +1990,11 @@ const styles = StyleSheet.create({
   tagTitleGroup: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 5,
   },
   tagBadgeLarge: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
+    paddingHorizontal: 6,
+    paddingVertical: 3,
     borderRadius: 8,
   },
   tagBadgeLargeText: {
@@ -1517,10 +2022,10 @@ const styles = StyleSheet.create({
   tagExtraPills: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 6,
+    gap: 4,
   },
   extraTagPill: {
-    paddingHorizontal: 7,
+    paddingHorizontal: 5,
     paddingVertical: 2,
     borderRadius: 6,
   },
@@ -1529,7 +2034,7 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   tagCompositionWrap: {
-    gap: 5,
+    gap: 3,
   },
   stackedBar: {
     height: 7,
@@ -1562,8 +2067,8 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     alignItems: 'center',
     backgroundColor: COLORS.bgCard,
-    paddingHorizontal: 18,
-    paddingVertical: 14,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.divider,
   },
@@ -1583,34 +2088,34 @@ const styles = StyleSheet.create({
     color: COLORS.textSecondary,
   },
   drillScrollContent: {
-    padding: 14,
-    paddingBottom: 32,
-    gap: 12,
+    padding: 9,
+    paddingBottom: 21,
+    gap: 8,
   },
   drillCard: {
     backgroundColor: COLORS.bgCard,
-    borderRadius: 18,
-    padding: 14,
-    gap: 10,
+    borderRadius: 12,
+    padding: 9,
+    gap: 6,
   },
   subRankList: {
     borderTopWidth: 1,
     borderTopColor: COLORS.divider,
-    paddingTop: 8,
-    gap: 4,
+    paddingTop: 5,
+    gap: 3,
   },
   subRankRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 8,
-    paddingHorizontal: 8,
+    paddingVertical: 5,
+    paddingHorizontal: 5,
     borderRadius: 10,
   },
   subRankLeft: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 4,
   },
   subColorDot: {
     width: 9,
@@ -1635,10 +2140,10 @@ const styles = StyleSheet.create({
   entryRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 10,
+    paddingVertical: 6,
     borderTopWidth: 1,
     borderTopColor: COLORS.divider,
-    gap: 10,
+    gap: 6,
   },
   entryIcon: {
     fontSize: 18,

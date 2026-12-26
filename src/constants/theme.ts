@@ -42,8 +42,14 @@ export const ACCOUNT_SUBTYPE_META = {
   debit_card: { label: '储蓄卡', icon: '💳', defaultKind: 'asset' as const, color: '#2563EB' },
   credit_card: { label: '信用卡', icon: '🏦', defaultKind: 'liability' as const, color: '#DC2626' },
   credit_pay: { label: '消费信贷', icon: '🛍️', defaultKind: 'liability' as const, color: '#EA580C' },
-  other: { label: '其他账户', icon: '🗂️', defaultKind: 'asset' as const, color: '#64748B' },
+  other: { label: '其他资产', icon: '🗂️', defaultKind: 'asset' as const, color: '#64748B' },
+  other_liability: { label: '其他负债', icon: '🧾', defaultKind: 'liability' as const, color: '#9F1239' },
 };
+
+export const PRESET_ACCOUNT_TYPE_ICONS = [
+  '💵', '📱', '💬', '💙', '💳', '🏦', '🛍️', '🪙', '🧧', '📈',
+  '🏠', '🚗', '💼', '🎓', '🤝', '🧾', '🗂️', '💎', '🏧', '🐷',
+];
 
 export const PRESET_CATEGORY_ICONS = [
   '🍜', '🍱', '☕', '🍎', '🍲',

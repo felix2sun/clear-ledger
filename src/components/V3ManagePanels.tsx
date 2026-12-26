@@ -29,6 +29,7 @@ import {
 } from '../types/ledger';
 import { formatDateInput, formatDateTimePill } from '../utils/date';
 import { centsToPlainInput, formatCents, yuanToCents } from '../utils/money';
+import { AutoFocusTextInput, useKeyboardHeight } from './AutoFocusTextInput';
 import { ConfirmDialog } from './ConfirmDialog';
 import { DateTimePickerModal } from './DateTimePickerModal';
 
@@ -66,6 +67,7 @@ export function RecurringManagePanel({
   );
 
   const [showModal, setShowModal] = useState(false);
+  const keyboardHeight = useKeyboardHeight(showModal);
   const [editingRule, setEditingRule] = useState<RecurringRule | null>(null);
 
   const [name, setName] = useState('');
@@ -285,7 +287,7 @@ export function RecurringManagePanel({
         animationType="slide"
         onRequestClose={() => setShowModal(false)}
       >
-        <View style={styles.backdrop}>
+        <View style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}>
           <Pressable style={styles.backdropTouch} onPress={() => setShowModal(false)} />
           <View style={styles.modalSheet}>
             <View style={styles.modalHeader}>
@@ -303,7 +305,8 @@ export function RecurringManagePanel({
               showsVerticalScrollIndicator={false}
             >
               <Text style={styles.fieldLabel}>规则名称</Text>
-              <TextInput
+              <AutoFocusTextInput
+                focusWhen={showModal}
                 style={styles.input}
                 value={name}
                 onChangeText={setName}

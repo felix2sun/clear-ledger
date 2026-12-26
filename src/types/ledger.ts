@@ -56,7 +56,25 @@ export type AccountSubType =
   | 'debit_card'
   | 'credit_card'
   | 'credit_pay'
-  | 'other';
+  | 'other'
+  | 'other_liability'
+  // 用户在「管理 › 分类 › 账户分类」中自定义的账户类型 ID
+  | (string & {});
+
+/** 账户类型（账户分类），内置 + 用户自定义 */
+export interface AccountTypeDef {
+  /** 内置类型 ID 与 Account.subType 取值一致（cash / ewallet / ...），自定义类型为随机 ID */
+  id: string;
+  name: string;
+  icon: string;
+  color: string;
+  /** 该类型账户属于资产还是负债 */
+  kind: AccountKind;
+  isSystem: boolean;
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+}
 
 export interface Account {
   id: string;
@@ -72,12 +90,19 @@ export interface Account {
   color: string;
   includeInNetWorth: boolean;
   isArchived: boolean;
+  /** 是否在日常列表与记账选择器中隐藏 */
+  isHidden?: boolean;
+  /** 信用/负债账户账单日（每月 1~31 日） */
+  billingDay?: number | null;
+  /** 信用/负债账户还款日（每月 1~31 日） */
+  repaymentDay?: number | null;
   sortOrder: number;
   createdAt: number;
   updatedAt: number;
 }
 
-export type CategoryType = 'expense' | 'income';
+/** expense 支出 / income 收入 / transfer 转账分类（仅用于标记转账用途，不计入收支统计） */
+export type CategoryType = 'expense' | 'income' | 'transfer';
 
 export interface Category {
   id: string;
@@ -101,6 +126,14 @@ export interface Tag {
   id: string;
   name: string;
   color: string;
+  isArchived: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Merchant {
+  id: string;
+  name: string;
   isArchived: boolean;
   createdAt: number;
   updatedAt: number;
@@ -142,6 +175,8 @@ export interface Transaction {
   currency: string;
   /** 业务发生时间戳（毫秒） */
   occurredAt: number;
+  /** 关联商户名称（可选） */
+  merchant?: string;
   note: string;
   /** 关联标签 ID 列表 */
   tagIds: string[];
@@ -159,10 +194,14 @@ export interface ReimbursementItem {
 
 export interface CloudOcrConfig {
   enabled: boolean;
-  /** OpenAI 兼容接口地址，如 https://dashscope.aliyuncs.com/compatible-mode/v1 或 https://api.siliconflow.cn/v1 */
+  /** OpenAI 兼容接口地址，如 https://open.bigmodel.cn/api/paas/v4 或 https://dashscope.aliyuncs.com/compatible-mode/v1 */
   baseUrl: string;
   apiKey: string;
   model: string;
+  /** 用户自定义的识图提示词模板（为空时按模型自动使用内置默认模板） */
+  customPrompt?: string;
+  /** 按模型档位保存的自定义提示词（zhipu / qwen / gemini / openai） */
+  customPromptsByModel?: Record<string, string>;
 }
 
 export interface LedgerSnapshot {
@@ -177,12 +216,20 @@ export interface LedgerSnapshot {
   accounts: Account[];
   categories: Category[];
   tags: Tag[];
+  /** 常用商户列表 */
+  merchants?: Merchant[];
   transactions: Transaction[];
   reimbursementItems: ReimbursementItem[];
   /** 本地自学习的「商户名(小写) ➔ 分类 ID」映射，让离线识别越用越准 */
   merchantCategoryMap?: Record<string, string>;
   /** 可选的云端多模态视觉 API 配置（保存在设备本地，供 Expo Go / Web 或复杂长图使用） */
   cloudOcrConfig?: CloudOcrConfig;
+  /** 账户类型（账户分类）列表，缺省时由 ensureV3Collections 补齐内置类型 */
+  accountTypes?: AccountTypeDef[];
+  /** 是否已为该账本补充过内置转账分类（避免用户删光后又被重新补回） */
+  transferCategoriesSeeded?: boolean;
+  /** 是否已同步新版支出分类体系（避免存量设备未更新，且只执行一次） */
+  expenseCategoriesV2Synced?: boolean;
 }
 
 export interface CreateExpenseOrIncomeInput {
@@ -192,6 +239,7 @@ export interface CreateExpenseOrIncomeInput {
   accountId: string;
   categoryId: string;
   occurredAt: number;
+  merchant?: string;
   note?: string;
   tagIds?: string[];
   reimbursable?: boolean;
@@ -204,7 +252,10 @@ export interface CreateTransferInput {
   feeAmount?: number;
   fromAccountId: string;
   toAccountId: string;
+  /** 可选的转账分类 ID（type === 'transfer' 的分类） */
+  categoryId?: string | null;
   occurredAt: number;
+  merchant?: string;
   note?: string;
   tagIds?: string[];
   externalRef?: string | null;
@@ -243,6 +294,7 @@ export interface UpdateTransactionInput {
   toAccountId?: string | null;
   categoryId?: string | null;
   occurredAt?: number;
+  merchant?: string;
   note?: string;
   tagIds?: string[];
   reimbursable?: boolean;

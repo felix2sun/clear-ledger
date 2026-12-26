@@ -114,3 +114,48 @@ export function shiftMonth(year: number, month: number, offset: number): { year:
     month: d.getMonth() + 1,
   };
 }
+
+export interface BillingCycleInfo {
+  /** 排序键 YYYY-MM（以账单结束月为准） */
+  key: string;
+  /** 标题，如 "2026年12月账单" */
+  title: string;
+  /** 周期范围，如 "11.11 - 12.10" */
+  rangeLabel: string;
+}
+
+function getDaysInMonth(year: number, month: number): number {
+  return new Date(year, month, 0).getDate();
+}
+
+/**
+ * 按信用账户账单日计算某笔交易所属的记账周期：
+ * 一个记账周期 = 上月账单日的下一天 ~ 本月账单日（含两端）。
+ * 若某月天数少于账单日（如 2 月），自动收敛至该月最后一天。
+ */
+export function getBillingCycleForDate(timestamp: number, billingDay: number): BillingCycleInfo {
+  const clampedDay = Math.max(1, Math.min(31, Math.trunc(billingDay)));
+  const d = new Date(timestamp);
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  const day = d.getDate();
+
+  const endDayThisMonth = Math.min(clampedDay, getDaysInMonth(y, m));
+  const endYm = day <= endDayThisMonth ? { year: y, month: m } : shiftMonth(y, m, 1);
+  const endDay = Math.min(clampedDay, getDaysInMonth(endYm.year, endYm.month));
+
+  const prevYm = shiftMonth(endYm.year, endYm.month, -1);
+  const prevEndDay = Math.min(clampedDay, getDaysInMonth(prevYm.year, prevYm.month));
+  const startDate = new Date(prevYm.year, prevYm.month - 1, prevEndDay + 1);
+
+  const sM = String(startDate.getMonth() + 1).padStart(2, '0');
+  const sD = String(startDate.getDate()).padStart(2, '0');
+  const eM = String(endYm.month).padStart(2, '0');
+  const eD = String(endDay).padStart(2, '0');
+
+  return {
+    key: `${endYm.year}-${eM}`,
+    title: `${endYm.year}年${endYm.month}月账单`,
+    rangeLabel: `${sM}.${sD} - ${eM}.${eD}`,
+  };
+}

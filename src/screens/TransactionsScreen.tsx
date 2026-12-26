@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal,
+  PanResponder,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -8,7 +9,10 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { AutoFocusTextInput, useKeyboardHeight } from '../components/AutoFocusTextInput';
 import { ConfirmDialog, ToastBanner } from '../components/ConfirmDialog';
+import { DayTotal, MonthCalendar } from '../components/MonthCalendar';
+import { QuickModal } from '../components/QuickModal';
 import { COLORS } from '../constants/theme';
 import {
   computeMonthlySummary,
@@ -41,7 +45,7 @@ export interface TransactionsScreenProps {
   snapshot: LedgerSnapshot;
   externalFilterAccountId: string | null;
   onClearExternalFilterAccount: () => void;
-  onOpenNewRecord: () => void;
+  onOpenNewRecord: (occurredAt?: number) => void;
   onEditTransaction: (tx: Transaction) => void;
   onOpenBudgetSetup: () => void;
 }
@@ -58,6 +62,26 @@ export function TransactionsScreen({
   const [year, setYear] = useState(nowYm.year);
   const [month, setMonth] = useState(nowYm.month);
 
+  // 日历左右滑动切换月份（向左滑 = 下月，向右滑 = 上月）
+  const ymRef = useRef({ year, month });
+  ymRef.current = { year, month };
+  const swipeResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onMoveShouldSetPanResponder: (_e, g) =>
+          Math.abs(g.dx) > 12 && Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
+        onPanResponderRelease: (_e, g) => {
+          if (Math.abs(g.dx) < 40) return;
+          const next = shiftMonth(ymRef.current.year, ymRef.current.month, g.dx < 0 ? 1 : -1);
+          setYear(next.year);
+          setMonth(next.month);
+        },
+      }),
+    []
+  );
+
+  const [showYmPicker, setShowYmPicker] = useState(false);
+  const [pickerYear, setPickerYear] = useState(nowYm.year);
   const [filterAccountId, setFilterAccountId] = useState<string | null>(null);
   const [filterCategoryId, setFilterCategoryId] = useState<string | null>(null);
   const [filterTagId, setFilterTagId] = useState<string | null>(null);
@@ -111,6 +135,25 @@ export function TransactionsScreen({
     ]
   );
 
+  // 日历每日汇总（不受筛选条件影响）
+  const calendarTotals = useMemo(() => {
+    const all = queryFilteredTransactions(snapshot, {
+      ledgerId: activeLedgerId,
+      year,
+      month,
+      accountId: null,
+      categoryId: null,
+      tagId: null,
+      type: 'all',
+      keyword: '',
+    });
+    const map = new Map<string, DayTotal>();
+    for (const g of groupTransactionsByDay(snapshot, all)) {
+      map.set(g.dateKey, { expense: g.dayExpense, income: g.dayIncome });
+    }
+    return map;
+  }, [snapshot, activeLedgerId, year, month]);
+
   const dayGroups = useMemo(
     () => groupTransactionsByDay(snapshot, filteredTransactions),
     [snapshot, filteredTransactions]
@@ -118,6 +161,10 @@ export function TransactionsScreen({
 
   // 账单详情与操作弹窗
   const [detailTx, setDetailTx] = useState<Transaction | null>(null);
+  // 关闭动画期间保留上一次内容，避免抽屉先变空再收起
+  const lastDetailTxRef = useRef<Transaction | null>(null);
+  if (detailTx) lastDetailTxRef.current = detailTx;
+  const shownDetailTx = detailTx ?? lastDetailTxRef.current;
   const [confirmDeleteTx, setConfirmDeleteTx] = useState<Transaction | null>(null);
 
   // 发起退款弹窗状态
@@ -126,6 +173,7 @@ export function TransactionsScreen({
   const [refundAccountId, setRefundAccountId] = useState('');
   const [refundDateInput, setRefundDateInput] = useState('');
   const [refundNote, setRefundNote] = useState('');
+  const refundKeyboardHeight = useKeyboardHeight(refundTargetTx !== null);
 
   const [toast, setToast] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(
     null
@@ -194,13 +242,20 @@ export function TransactionsScreen({
       : null;
 
     if (tx.type === 'transfer') {
+      const transferCat = tx.categoryId
+        ? getCategoryDisplayPath(snapshot.categories, tx.categoryId)
+        : null;
+      const baseSub = transferCat ? transferCat.label : '内部转账';
       return {
-        icon: '⇄',
+        icon: transferCat ? transferCat.icon : '⇄',
         color: COLORS.transfer,
         title: `${acc?.name ?? '账户'} ➔ ${toAcc?.name ?? '账户'}`,
         amountText: formatCents(tx.amount, { showSymbol: true }),
         amountColor: COLORS.transfer,
-        accountSubtitle: tx.feeAmount > 0 ? `转账 · 手续费 ¥${formatCents(tx.feeAmount)}` : '内部转账',
+        accountSubtitle:
+          tx.feeAmount > 0
+            ? `${baseSub} · 手续费 ¥${formatCents(tx.feeAmount)}`
+            : baseSub,
       };
     }
 
@@ -285,8 +340,65 @@ export function TransactionsScreen({
     <View style={styles.screen}>
       <ToastBanner message={toast?.text ?? null} type={toast?.type} />
 
-      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+      <Modal
+        visible={showYmPicker}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowYmPicker(false)}
+      >
+        <Pressable style={styles.ymBackdrop} onPress={() => setShowYmPicker(false)}>
+          <Pressable style={styles.ymSheet} onPress={() => {}}>
+            <View style={styles.ymYearRow}>
+              <Pressable style={styles.monthArrowBtn} onPress={() => setPickerYear((y) => y - 1)}>
+                <Text style={styles.monthArrowText}>‹</Text>
+              </Pressable>
+              <Text style={styles.monthTitle}>{pickerYear}年</Text>
+              <Pressable style={styles.monthArrowBtn} onPress={() => setPickerYear((y) => y + 1)}>
+                <Text style={styles.monthArrowText}>›</Text>
+              </Pressable>
+            </View>
+            <View style={styles.ymGrid}>
+              {Array.from({ length: 12 }, (_, i) => i + 1).map((m) => {
+                const active = pickerYear === year && m === month;
+                const isNow = pickerYear === nowYm.year && m === nowYm.month;
+                return (
+                  <Pressable
+                    key={m}
+                    style={[styles.ymCell, active && styles.ymCellActive]}
+                    onPress={() => {
+                      setYear(pickerYear);
+                      setMonth(m);
+                      setShowYmPicker(false);
+                    }}
+                  >
+                    <Text style={[styles.ymCellText, active && styles.ymCellTextActive]}>
+                      {m}月{isNow && !active ? '·今' : ''}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+            <Pressable
+              style={styles.ymTodayBtn}
+              onPress={() => {
+                setYear(nowYm.year);
+                setMonth(nowYm.month);
+                setShowYmPicker(false);
+              }}
+            >
+              <Text style={styles.ymTodayText}>回到本月</Text>
+            </Pressable>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
+      <ScrollView
+        contentContainerStyle={styles.scrollContent}
+        stickyHeaderIndices={[0]}
+        showsVerticalScrollIndicator={false}
+      >
         {/* 顶部月度收支卡片（中式红收绿支） */}
+        <View style={styles.stickyWrap}>
         <View style={styles.summaryCard}>
           <View style={styles.monthBar}>
             <Pressable
@@ -302,13 +414,12 @@ export function TransactionsScreen({
 
             <Pressable
               onPress={() => {
-                const cur = getYearMonth(Date.now());
-                setYear(cur.year);
-                setMonth(cur.month);
+                setPickerYear(year);
+                setShowYmPicker(true);
               }}
             >
               <Text style={styles.monthTitle}>
-                {year}年{month}月
+                {year}年{month}月 ▾
               </Text>
             </Pressable>
 
@@ -339,25 +450,25 @@ export function TransactionsScreen({
                 {formatCents(monthlySummary.totalIncome, { showSymbol: true })}
               </Text>
             </View>
-          </View>
 
-          <View style={styles.balanceFooter}>
-            <Text style={styles.balanceFooterLabel}>月度结余</Text>
-            <Text
-              style={[
-                styles.balanceFooterValue,
-                {
-                  color:
-                    monthlySummary.netBalance > 0
-                      ? COLORS.income
-                      : monthlySummary.netBalance < 0
-                        ? COLORS.expense
-                        : COLORS.textSecondary,
-                },
-              ]}
-            >
-              {formatCents(monthlySummary.netBalance, { showSymbol: true, showPlus: true })}
-            </Text>
+            <View style={styles.metricCol}>
+              <Text style={styles.metricLabel}>月度结余</Text>
+              <Text
+                style={[
+                  styles.metricMainValue,
+                  {
+                    color:
+                      monthlySummary.netBalance > 0
+                        ? COLORS.income
+                        : monthlySummary.netBalance < 0
+                          ? COLORS.expense
+                          : COLORS.textSecondary,
+                  },
+                ]}
+              >
+                {formatCents(monthlySummary.netBalance, { showSymbol: true, showPlus: true })}
+              </Text>
+            </View>
           </View>
 
           {/* 月度总预算实时进度与超支预警条 */}
@@ -414,6 +525,17 @@ export function TransactionsScreen({
             </Pressable>
           )}
         </View>
+        </View>
+
+        {/* 当月日历：点击日期直接记当天的账 */}
+        <View style={styles.calendarCard} {...swipeResponder.panHandlers}>
+          <MonthCalendar
+            year={year}
+            month={month}
+            dayTotals={calendarTotals}
+            onSelectDay={(ts) => onOpenNewRecord(ts)}
+          />
+        </View>
 
         {/* 搜索与多维筛选栏 */}
         <View style={styles.filterSection}>
@@ -421,7 +543,7 @@ export function TransactionsScreen({
             style={styles.searchInput}
             value={keyword}
             onChangeText={setKeyword}
-            placeholder="🔍 搜索备注、分类或 #标签..."
+            placeholder="🔍 搜索备注、商户、分类或 #标签..."
             placeholderTextColor={COLORS.textMuted}
           />
 
@@ -647,7 +769,7 @@ export function TransactionsScreen({
               {hasAnyFilter ? '可尝试清空筛选条件查看全部流水' : '点击下方「+ 记一笔」开启清晰账本'}
             </Text>
             {!hasAnyFilter && (
-              <Pressable style={styles.emptyCtaBtn} onPress={onOpenNewRecord}>
+              <Pressable style={styles.emptyCtaBtn} onPress={() => onOpenNewRecord()}>
                 <Text style={styles.emptyCtaText}>+ 立即记一笔</Text>
               </Pressable>
             )}
@@ -695,7 +817,7 @@ export function TransactionsScreen({
                     onPress={() => setDetailTx(tx)}
                   >
                     <View style={[styles.txIconBox, { backgroundColor: `${vis.color}14` }]}>
-                      <Text style={{ fontSize: 19 }}>{vis.icon}</Text>
+                      <Text style={{ fontSize: 17 }}>{vis.icon}</Text>
                     </View>
 
                     <View style={styles.txMiddle}>
@@ -724,8 +846,12 @@ export function TransactionsScreen({
                         {String(new Date(tx.occurredAt).getHours()).padStart(2, '0')}:
                         {String(new Date(tx.occurredAt).getMinutes()).padStart(2, '0')} ·{' '}
                         {vis.accountSubtitle}
-                        {tx.note ? ` · ${tx.note}` : ''}
+                        {tx.merchant ? ` · ${tx.merchant}` : ''}
                       </Text>
+
+                      {tx.note ? (
+                        <Text style={styles.txNote}>{tx.note}</Text>
+                      ) : null}
 
                       {(refunded > 0 || txTags.length > 0 || Boolean(txBook)) && (
                         <View style={styles.badgesWrap}>
@@ -773,15 +899,14 @@ export function TransactionsScreen({
       </ScrollView>
 
       {/* 账单详情与操作抽屉 */}
-      <Modal
+      <QuickModal
         visible={detailTx !== null}
-        transparent
-        animationType="fade"
         onRequestClose={() => setDetailTx(null)}
+        openDuration={150}
+        closeDuration={110}
       >
-        <Pressable style={styles.sheetBackdrop} onPress={() => setDetailTx(null)}>
-          <Pressable style={styles.detailSheet} onPress={(e) => e.stopPropagation()}>
-            {detailTx && (() => {
+          <View style={styles.detailSheet}>
+            {shownDetailTx && ((detailTx) => {
               const vis = getTransactionVisual(detailTx);
               const refunded =
                 detailTx.type === 'expense'
@@ -811,6 +936,12 @@ export function TransactionsScreen({
                       <Text style={styles.detailInfoLabel}>账户</Text>
                       <Text style={styles.detailInfoVal}>{vis.accountSubtitle}</Text>
                     </View>
+                    {detailTx.merchant ? (
+                      <View style={styles.detailInfoRow}>
+                        <Text style={styles.detailInfoLabel}>商户</Text>
+                        <Text style={styles.detailInfoVal}>{detailTx.merchant}</Text>
+                      </View>
+                    ) : null}
                     <View style={styles.detailInfoRow}>
                       <Text style={styles.detailInfoLabel}>发生时间</Text>
                       <Text style={styles.detailInfoVal}>
@@ -874,10 +1005,9 @@ export function TransactionsScreen({
                   </View>
                 </>
               );
-            })()}
-          </Pressable>
-        </Pressable>
-      </Modal>
+            })(shownDetailTx)}
+          </View>
+      </QuickModal>
 
       {/* 发起退款弹窗 */}
       <Modal
@@ -886,7 +1016,13 @@ export function TransactionsScreen({
         animationType="slide"
         onRequestClose={() => setRefundTargetTx(null)}
       >
-        <Pressable style={styles.sheetBackdrop} onPress={() => setRefundTargetTx(null)}>
+        <Pressable
+          style={[
+            styles.sheetBackdrop,
+            refundKeyboardHeight > 0 && { paddingBottom: refundKeyboardHeight },
+          ]}
+          onPress={() => setRefundTargetTx(null)}
+        >
           <Pressable style={styles.refundModal} onPress={(e) => e.stopPropagation()}>
             {refundTargetTx && (() => {
               const refunded = getRefundedAmountForExpense(snapshot, refundTargetTx.id);
@@ -900,7 +1036,8 @@ export function TransactionsScreen({
                   </Text>
 
                   <Text style={styles.fieldLabel}>退款金额 (元)</Text>
-                  <TextInput
+                  <AutoFocusTextInput
+                    focusWhen={refundTargetTx !== null}
                     style={styles.fieldInput}
                     value={refundAmountInput}
                     onChangeText={setRefundAmountInput}
@@ -1009,20 +1146,83 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.bgCanvas,
   },
   scrollContent: {
-    padding: 16,
-    paddingBottom: 105,
-    gap: 12,
+    padding: 8,
+    paddingTop: 0,
+    paddingBottom: 80,
+    gap: 6,
+  },
+  ymBackdrop: {
+    flex: 1,
+    backgroundColor: COLORS.bgOverlay,
+    justifyContent: 'center',
+    paddingHorizontal: 28,
+  },
+  ymSheet: {
+    backgroundColor: COLORS.bgCard,
+    borderRadius: 12,
+    padding: 12,
+    gap: 10,
+  },
+  ymYearRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  ymGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  ymCell: {
+    width: '23.5%',
+    paddingVertical: 9,
+    borderRadius: 8,
+    alignItems: 'center',
+    backgroundColor: COLORS.bgMuted,
+  },
+  ymCellActive: {
+    backgroundColor: COLORS.primary,
+  },
+  ymCellText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: COLORS.textPrimary,
+  },
+  ymCellTextActive: {
+    color: COLORS.textInverse,
+  },
+  ymTodayBtn: {
+    alignItems: 'center',
+    paddingVertical: 8,
+  },
+  ymTodayText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: COLORS.accent,
+  },
+  stickyWrap: {
+    backgroundColor: COLORS.bgCanvas,
+    paddingTop: 8,
+    paddingBottom: 6,
+    marginBottom: -6,
+    zIndex: 2,
   },
   summaryCard: {
     backgroundColor: COLORS.bgCard,
-    borderRadius: 20,
-    padding: 18,
+    borderRadius: 12,
+    padding: 10,
+  },
+  calendarCard: {
+    backgroundColor: COLORS.bgCard,
+    borderRadius: 12,
+    paddingHorizontal: 6,
+    paddingVertical: 8,
   },
   monthBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 16,
+    marginBottom: 8,
   },
   monthArrowBtn: {
     paddingHorizontal: 10,
@@ -1042,13 +1242,14 @@ const styles = StyleSheet.create({
   },
   metricsRow: {
     flexDirection: 'row',
-    gap: 12,
+    gap: 6,
   },
   metricCol: {
     flex: 1,
     backgroundColor: COLORS.bgMuted,
-    borderRadius: 14,
-    padding: 13,
+    borderRadius: 8,
+    paddingVertical: 7,
+    paddingHorizontal: 9,
   },
   metricLabel: {
     fontSize: 12,
@@ -1056,9 +1257,9 @@ const styles = StyleSheet.create({
     fontWeight: '500',
   },
   metricMainValue: {
-    fontSize: 21,
+    fontSize: 16,
     fontWeight: '800',
-    marginTop: 6,
+    marginTop: 2,
   },
   balanceFooter: {
     flexDirection: 'row',
@@ -1079,11 +1280,11 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   budgetBarBox: {
-    marginTop: 12,
+    marginTop: 8,
     backgroundColor: COLORS.bgMuted,
-    borderRadius: 12,
-    padding: 10,
-    gap: 6,
+    borderRadius: 8,
+    padding: 8,
+    gap: 4,
   },
   budgetTopLine: {
     flexDirection: 'row',
@@ -1110,8 +1311,8 @@ const styles = StyleSheet.create({
     borderRadius: 3,
   },
   setBudgetEntry: {
-    marginTop: 11,
-    paddingTop: 10,
+    marginTop: 8,
+    paddingTop: 7,
     borderTopWidth: 1,
     borderTopColor: COLORS.divider,
   },
@@ -1133,13 +1334,13 @@ const styles = StyleSheet.create({
     color: COLORS.textSecondary,
   },
   filterSection: {
-    gap: 8,
+    gap: 6,
   },
   searchInput: {
     backgroundColor: COLORS.bgCard,
-    borderRadius: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
     fontSize: 13,
     color: COLORS.textPrimary,
   },
@@ -1149,9 +1350,9 @@ const styles = StyleSheet.create({
   },
   filterPill: {
     backgroundColor: COLORS.bgCard,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
   },
   filterPillActive: {
     backgroundColor: COLORS.primary,
@@ -1236,15 +1437,15 @@ const styles = StyleSheet.create({
   },
   dayCard: {
     backgroundColor: COLORS.bgCard,
-    borderRadius: 18,
+    borderRadius: 12,
     overflow: 'hidden',
   },
   dayHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
     backgroundColor: '#FAFBFD',
     borderBottomWidth: 1,
     borderBottomColor: COLORS.divider,
@@ -1265,18 +1466,18 @@ const styles = StyleSheet.create({
   txRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 13,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.divider,
   },
   txIconBox: {
-    width: 40,
-    height: 40,
-    borderRadius: 12,
+    width: 34,
+    height: 34,
+    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 12,
+    marginRight: 10,
   },
   txMiddle: {
     flex: 1,
@@ -1288,7 +1489,7 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   txTitle: {
-    fontSize: 15,
+    fontSize: 14,
     fontWeight: '600',
     color: COLORS.textPrimary,
     flexShrink: 1,
@@ -1305,7 +1506,13 @@ const styles = StyleSheet.create({
   txSub: {
     fontSize: 12,
     color: COLORS.textMuted,
-    marginTop: 3,
+    marginTop: 1,
+  },
+  txNote: {
+    fontSize: 12,
+    color: COLORS.textSecondary,
+    marginTop: 2,
+    lineHeight: 16,
   },
   badgesWrap: {
     flexDirection: 'row',
@@ -1337,7 +1544,7 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
   },
   txAmount: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '700',
   },
   sheetBackdrop: {

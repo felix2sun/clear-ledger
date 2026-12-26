@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal,
   Platform,
@@ -11,14 +11,43 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { AutoFocusTextInput, useKeyboardHeight } from '../components/AutoFocusTextInput';
 import { ConfirmDialog, ToastBanner } from '../components/ConfirmDialog';
 import { CsvImportExportCard, RecurringManagePanel } from '../components/V3ManagePanels';
-import { COLORS, PRESET_CATEGORY_ICONS, PRESET_TAG_COLORS } from '../constants/theme';
-import { getActiveOcrModeLabel } from '../ocr/ocrService';
+import {
+  COLORS,
+  PRESET_ACCOUNT_TYPE_ICONS,
+  PRESET_CATEGORY_ICONS,
+  PRESET_TAG_COLORS,
+} from '../constants/theme';
+import { getAccountTypes } from '../engine/v3Engine';
+import { getActiveOcrModeLabel, testCloudOcrConnection } from '../ocr/ocrService';
+import {
+  getDefaultOcrPrompt,
+  getEffectiveOcrPromptTemplate,
+  OCR_PROMPT_PLACEHOLDERS,
+  OCR_PROMPT_PROFILE_LIST,
+  resolveOcrPromptProfile,
+} from '../ocr/prompts';
 import { ledgerActions } from '../store/ledgerStore';
-import { Category, CategoryType, LedgerSnapshot, Tag } from '../types/ledger';
+import {
+  AccountKind,
+  AccountTypeDef,
+  Category,
+  CategoryType,
+  LedgerSnapshot,
+  Merchant,
+  Tag,
+} from '../types/ledger';
 
-export type ManageSectionKey = 'categories' | 'tags' | 'recurring' | 'ocr' | 'backup';
+export type ManageSectionKey =
+  | 'categories'
+  | 'tags'
+  | 'merchants'
+  | 'recurring'
+  | 'ocr'
+  | 'backup';
+type ManageCategoryTab = CategoryType | 'account';
 
 export interface ManageScreenProps {
   snapshot: LedgerSnapshot;
@@ -27,7 +56,7 @@ export interface ManageScreenProps {
 
 export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
   const [section, setSection] = useState<ManageSectionKey>(initialSection ?? 'categories');
-  const [catType, setCatType] = useState<CategoryType>('expense');
+  const [catType, setCatType] = useState<ManageCategoryTab>('expense');
 
   useEffect(() => {
     if (initialSection) {
@@ -40,12 +69,24 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
     Boolean(snapshot.cloudOcrConfig?.enabled)
   );
   const [cloudBaseUrl, setCloudBaseUrl] = useState(
-    snapshot.cloudOcrConfig?.baseUrl || 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+    snapshot.cloudOcrConfig?.baseUrl || 'https://open.bigmodel.cn/api/paas/v4'
   );
   const [cloudApiKey, setCloudApiKey] = useState(snapshot.cloudOcrConfig?.apiKey || '');
   const [cloudModel, setCloudModel] = useState(
-    snapshot.cloudOcrConfig?.model || 'qwen-vl-max'
+    snapshot.cloudOcrConfig?.model || 'glm-4v-flash'
   );
+  const [cloudCustomPromptsMap, setCloudCustomPromptsMap] = useState<Record<string, string>>(
+    snapshot.cloudOcrConfig?.customPromptsByModel ?? {}
+  );
+  const [cloudPromptInput, setCloudPromptInput] = useState(() =>
+    getEffectiveOcrPromptTemplate(
+      snapshot.cloudOcrConfig ?? {
+        baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+        model: 'glm-4v-flash',
+      }
+    ).template
+  );
+  const [testingCloudOcr, setTestingCloudOcr] = useState(false);
 
   useEffect(() => {
     if (snapshot.cloudOcrConfig) {
@@ -53,8 +94,18 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
       setCloudBaseUrl(snapshot.cloudOcrConfig.baseUrl);
       setCloudApiKey(snapshot.cloudOcrConfig.apiKey);
       setCloudModel(snapshot.cloudOcrConfig.model);
+      setCloudCustomPromptsMap(snapshot.cloudOcrConfig.customPromptsByModel ?? {});
+      setCloudPromptInput(getEffectiveOcrPromptTemplate(snapshot.cloudOcrConfig).template);
     }
   }, [snapshot.cloudOcrConfig]);
+
+  const applyCloudPreset = (nextBaseUrl: string, nextModel: string) => {
+    const nextProfile = resolveOcrPromptProfile(nextModel, nextBaseUrl);
+    setCloudBaseUrl(nextBaseUrl);
+    setCloudModel(nextModel);
+    const savedForNext = cloudCustomPromptsMap[nextProfile.id]?.trim();
+    setCloudPromptInput(savedForNext || nextProfile.template);
+  };
 
   // 分类编辑弹窗
   const [showCatModal, setShowCatModal] = useState(false);
@@ -63,15 +114,37 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
   const [catNameInput, setCatNameInput] = useState('');
   const [catIconInput, setCatIconInput] = useState('🍜');
 
+  // 账户分类（账户类型）编辑弹窗
+  const [showAccTypeModal, setShowAccTypeModal] = useState(false);
+  const [editingAccType, setEditingAccType] = useState<AccountTypeDef | null>(null);
+  const [accTypeNameInput, setAccTypeNameInput] = useState('');
+  const [accTypeIconInput, setAccTypeIconInput] = useState('💳');
+  const [accTypeKindInput, setAccTypeKindInput] = useState<AccountKind>('asset');
+  const [confirmDeleteAccType, setConfirmDeleteAccType] = useState<AccountTypeDef | null>(null);
+
   // 标签编辑弹窗
   const [showTagModal, setShowTagModal] = useState(false);
   const [editingTag, setEditingTag] = useState<Tag | null>(null);
   const [tagNameInput, setTagNameInput] = useState('');
   const [tagColorInput, setTagColorInput] = useState(PRESET_TAG_COLORS[0]!);
 
+  // 商户编辑弹窗
+  const [showMerchantModal, setShowMerchantModal] = useState(false);
+  const [editingMerchant, setEditingMerchant] = useState<Merchant | null>(null);
+  const [merchantNameInput, setMerchantNameInput] = useState('');
+  const [confirmDeleteMerchant, setConfirmDeleteMerchant] = useState<Merchant | null>(null);
+
   // 备份导入导出弹窗
   const [showBackupModal, setShowBackupModal] = useState<'export' | 'import' | null>(null);
   const [backupJsonText, setBackupJsonText] = useState('');
+
+  const anyModalOpen =
+    showCatModal ||
+    showAccTypeModal ||
+    showTagModal ||
+    showMerchantModal ||
+    showBackupModal !== null;
+  const keyboardHeight = useKeyboardHeight(anyModalOpen);
 
   // 删除确认
   const [confirmDeleteCat, setConfirmDeleteCat] = useState<Category | null>(null);
@@ -82,17 +155,142 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
     null
   );
 
+  // 长按拖动排序状态（支持一级大类纵向拖动 & 二级子类网格拖动）
+  type DragState =
+    | { kind: 'primary'; draggingId: string; order: string[]; initialOrder: string[] }
+    | {
+        kind: 'secondary';
+        parentId: string;
+        draggingId: string;
+        order: string[];
+        initialOrder: string[];
+      };
+  const [dragState, setDragState] = useState<DragState | null>(null);
+  const lastTouchRef = useRef({ pageX: 0, pageY: 0 });
+  const dragOriginRef = useRef({ startPageX: 0, startPageY: 0, centerX: 0, centerY: 0 });
+  const primaryLayoutsRef = useRef<Record<string, { y: number; height: number }>>({});
+  const subLayoutsRef = useRef<
+    Record<string, Record<string, { x: number; y: number; width: number; height: number }>>
+  >({});
+
   const showToast = (text: string, type: 'info' | 'error' | 'success' = 'info') => {
     setToast({ text, type });
     setTimeout(() => setToast(null), 2600);
   };
 
-  const primaryCategories = useMemo(
-    () =>
-      snapshot.categories.filter(
-        (c) => !c.isArchived && c.type === catType && c.parentId === null
-      ),
-    [snapshot.categories, catType]
+  const primaryCategories = useMemo(() => {
+    if (catType === 'account') return [];
+    return snapshot.categories
+      .filter((c) => !c.isArchived && c.type === catType && c.parentId === null)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+  }, [snapshot.categories, catType]);
+
+  const startPrimaryDrag = (catId: string) => {
+    const order = primaryCategories.map((c) => c.id);
+    const lay = primaryLayoutsRef.current[catId];
+    dragOriginRef.current = {
+      startPageX: lastTouchRef.current.pageX,
+      startPageY: lastTouchRef.current.pageY,
+      centerX: 0,
+      centerY: lay ? lay.y + lay.height / 2 : 0,
+    };
+    setDragState({ kind: 'primary', draggingId: catId, order, initialOrder: order });
+  };
+
+  const startSecondaryDrag = (parentId: string, subId: string, siblingIds: string[]) => {
+    const lay = subLayoutsRef.current[parentId]?.[subId];
+    dragOriginRef.current = {
+      startPageX: lastTouchRef.current.pageX,
+      startPageY: lastTouchRef.current.pageY,
+      centerX: lay ? lay.x + lay.width / 2 : 0,
+      centerY: lay ? lay.y + lay.height / 2 : 0,
+    };
+    setDragState({
+      kind: 'secondary',
+      parentId,
+      draggingId: subId,
+      order: siblingIds,
+      initialOrder: siblingIds,
+    });
+  };
+
+  const handleDragTouchMove = (pageX: number, pageY: number) => {
+    if (!dragState) return;
+    const dx = pageX - dragOriginRef.current.startPageX;
+    const dy = pageY - dragOriginRef.current.startPageY;
+
+    if (dragState.kind === 'primary') {
+      const curY = dragOriginRef.current.centerY + dy;
+      let bestIdx = dragState.order.indexOf(dragState.draggingId);
+      let bestDist = Infinity;
+      dragState.order.forEach((id, idx) => {
+        const lay = primaryLayoutsRef.current[id];
+        if (!lay) return;
+        const dist = Math.abs(curY - (lay.y + lay.height / 2));
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = idx;
+        }
+      });
+      const curIdx = dragState.order.indexOf(dragState.draggingId);
+      if (bestIdx !== -1 && bestIdx !== curIdx) {
+        const nextOrder = [...dragState.order];
+        nextOrder.splice(curIdx, 1);
+        nextOrder.splice(bestIdx, 0, dragState.draggingId);
+        setDragState({ ...dragState, order: nextOrder });
+      }
+      return;
+    }
+
+    const curX = dragOriginRef.current.centerX + dx;
+    const curY = dragOriginRef.current.centerY + dy;
+    const layouts = subLayoutsRef.current[dragState.parentId] ?? {};
+    let bestIdx = dragState.order.indexOf(dragState.draggingId);
+    let bestDist = Infinity;
+    dragState.order.forEach((id, idx) => {
+      const lay = layouts[id];
+      if (!lay) return;
+      const cx = lay.x + lay.width / 2;
+      const cy = lay.y + lay.height / 2;
+      const dist = Math.hypot(curX - cx, curY - cy);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = idx;
+      }
+    });
+    const curIdx = dragState.order.indexOf(dragState.draggingId);
+    if (bestIdx !== -1 && bestIdx !== curIdx) {
+      const nextOrder = [...dragState.order];
+      nextOrder.splice(curIdx, 1);
+      nextOrder.splice(bestIdx, 0, dragState.draggingId);
+      setDragState({ ...dragState, order: nextOrder });
+    }
+  };
+
+  const finishDrag = () => {
+    if (!dragState) return;
+    const changed = dragState.order.some((id, idx) => id !== dragState.initialOrder[idx]);
+    if (changed) {
+      ledgerActions.reorderCategories(dragState.order);
+      showToast('分类顺序已保存', 'success');
+    }
+    setDragState(null);
+  };
+
+  const displayedPrimaryCategories = useMemo(() => {
+    if (dragState?.kind !== 'primary') return primaryCategories;
+    const map = new Map(primaryCategories.map((c) => [c.id, c]));
+    return dragState.order.map((id) => map.get(id)).filter((c): c is Category => Boolean(c));
+  }, [primaryCategories, dragState]);
+
+  const accountTypes = useMemo(() => getAccountTypes(snapshot), [snapshot]);
+  const assetAccountTypes = useMemo(
+    () => accountTypes.filter((t) => t.kind === 'asset'),
+    [accountTypes]
+  );
+  const liabilityAccountTypes = useMemo(
+    () => accountTypes.filter((t) => t.kind === 'liability'),
+    [accountTypes]
   );
 
   const activeTags = useMemo(
@@ -100,12 +298,48 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
     [snapshot.tags]
   );
 
+  const activeMerchants = useMemo(
+    () => (snapshot.merchants ?? []).filter((m) => !m.isArchived),
+    [snapshot.merchants]
+  );
+
   const openCreatePrimaryCat = () => {
     setEditingCat(null);
     setParentCatForNew(null);
     setCatNameInput('');
-    setCatIconInput('🍜');
+    setCatIconInput(catType === 'transfer' ? '🔁' : catType === 'income' ? '💰' : '🍜');
     setShowCatModal(true);
+  };
+
+  const openCreateAccType = (defaultKind: AccountKind = 'asset') => {
+    setEditingAccType(null);
+    setAccTypeNameInput('');
+    setAccTypeKindInput(defaultKind);
+    setAccTypeIconInput(defaultKind === 'liability' ? '💳' : '🏦');
+    setShowAccTypeModal(true);
+  };
+
+  const openEditAccType = (t: AccountTypeDef) => {
+    setEditingAccType(t);
+    setAccTypeNameInput(t.name);
+    setAccTypeKindInput(t.kind);
+    setAccTypeIconInput(t.icon);
+    setShowAccTypeModal(true);
+  };
+
+  const handleSaveAccType = () => {
+    try {
+      ledgerActions.saveAccountType({
+        id: editingAccType?.id,
+        name: accTypeNameInput,
+        icon: accTypeIconInput,
+        kind: accTypeKindInput,
+      });
+      setShowAccTypeModal(false);
+      showToast('账户类型已保存', 'success');
+    } catch (err: any) {
+      showToast(err?.message || '保存账户类型失败', 'error');
+    }
   };
 
   const openCreateSubCat = (parent: Category) => {
@@ -126,16 +360,25 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
 
   const handleSaveCategory = () => {
     try {
+      const targetType: CategoryType = editingCat
+        ? editingCat.type
+        : catType === 'account'
+          ? 'expense'
+          : catType;
       ledgerActions.saveCategory({
         id: editingCat?.id,
         parentId: editingCat ? editingCat.parentId : parentCatForNew?.id ?? null,
-        type: editingCat ? editingCat.type : catType,
+        type: targetType,
         name: catNameInput,
         icon: catIconInput,
         color:
           editingCat?.color ??
           parentCatForNew?.color ??
-          (catType === 'income' ? COLORS.income : COLORS.expense),
+          (targetType === 'income'
+            ? COLORS.income
+            : targetType === 'transfer'
+              ? COLORS.transfer
+              : COLORS.expense),
       });
       setShowCatModal(false);
       showToast('分类已保存', 'success');
@@ -155,6 +398,19 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
       showToast('标签已保存', 'success');
     } catch (err: any) {
       showToast(err?.message || '保存标签失败', 'error');
+    }
+  };
+
+  const handleSaveMerchant = () => {
+    try {
+      ledgerActions.saveMerchant({
+        id: editingMerchant?.id,
+        name: merchantNameInput,
+      });
+      setShowMerchantModal(false);
+      showToast('商户已保存', 'success');
+    } catch (err: any) {
+      showToast(err?.message || '保存商户失败', 'error');
     }
   };
 
@@ -204,7 +460,12 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
   };
 
   return (
-    <View style={styles.screen}>
+    <View
+      style={styles.screen}
+      onTouchMove={(e) => handleDragTouchMove(e.nativeEvent.pageX, e.nativeEvent.pageY)}
+      onTouchEnd={finishDrag}
+      onTouchCancel={finishDrag}
+    >
       <ToastBanner message={toast?.text ?? null} type={toast?.type} />
 
       {/* 顶部五模块切换 */}
@@ -213,10 +474,11 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
           {(
             [
               { key: 'categories', label: '分类' },
-              { key: 'tags', label: '#标签' },
+              { key: 'tags', label: '标签' },
+              { key: 'merchants', label: '商户' },
               { key: 'recurring', label: '周期' },
               { key: 'ocr', label: '识图' },
-              { key: 'backup', label: '导入备份' },
+              { key: 'backup', label: '备份' },
             ] as const
           ).map((tab) => (
             <Pressable
@@ -237,115 +499,243 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
         </View>
       </View>
 
-      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-        {section === 'categories' && (
-          <>
-            <View style={styles.catTypeRow}>
-              <View style={styles.catTypeSwitch}>
-                <Pressable
-                  style={[
-                    styles.catTypeBtn,
-                    catType === 'expense' && { backgroundColor: COLORS.expense },
-                  ]}
-                  onPress={() => setCatType('expense')}
-                >
-                  <Text
-                    style={[
-                      styles.catTypeText,
-                      catType === 'expense' && { color: COLORS.textInverse },
-                    ]}
-                  >
-                    支出分类
-                  </Text>
-                </Pressable>
-                <Pressable
-                  style={[
-                    styles.catTypeBtn,
-                    catType === 'income' && { backgroundColor: COLORS.income },
-                  ]}
-                  onPress={() => setCatType('income')}
-                >
-                  <Text
-                    style={[
-                      styles.catTypeText,
-                      catType === 'income' && { color: COLORS.textInverse },
-                    ]}
-                  >
-                    收入分类
-                  </Text>
-                </Pressable>
-              </View>
-
-              <Pressable style={styles.addPrimaryBtn} onPress={openCreatePrimaryCat}>
-                <Text style={styles.addPrimaryBtnText}>+ 新增一级分类</Text>
-              </Pressable>
-            </View>
-
-            {primaryCategories.map((parent) => {
-              const children = snapshot.categories.filter(
-                (c) => !c.isArchived && c.parentId === parent.id
-              );
+      {/* 分类页固定子栏：4 个分类小 tab + 新增按钮 */}
+      {section === 'categories' && (
+        <View style={styles.catFixedHeader}>
+          <View style={styles.catTypeSwitch}>
+            {(
+              [
+                { key: 'expense', label: '支出分类', color: COLORS.expense },
+                { key: 'income', label: '收入分类', color: COLORS.income },
+                { key: 'transfer', label: '转账分类', color: COLORS.transfer },
+                { key: 'account', label: '账户分类', color: COLORS.primary },
+              ] as const
+            ).map((item) => {
+              const active = catType === item.key;
               return (
-                <View key={parent.id} style={styles.catCard}>
-                  <View style={styles.catCardHeader}>
-                    <View style={styles.catTitleWrap}>
-                      <Text style={styles.catParentIcon}>{parent.icon}</Text>
-                      <Text style={styles.catParentName}>{parent.name}</Text>
-                      {parent.isSystem && (
-                        <View style={styles.sysBadge}>
-                          <Text style={styles.sysBadgeText}>系统</Text>
-                        </View>
-                      )}
-                    </View>
-
-                    <View style={styles.catHeaderActions}>
-                      <Pressable onPress={() => openCreateSubCat(parent)}>
-                        <Text style={styles.linkAction}>+ 子分类</Text>
-                      </Pressable>
-                      <Pressable onPress={() => openEditCat(parent)}>
-                        <Text style={styles.linkActionMuted}>编辑</Text>
-                      </Pressable>
-                      {!parent.isSystem && (
-                        <Pressable onPress={() => setConfirmDeleteCat(parent)}>
-                          <Text style={[styles.linkActionMuted, { color: COLORS.danger }]}>
-                            删除
-                          </Text>
-                        </Pressable>
-                      )}
-                    </View>
-                  </View>
-
-                  <View style={styles.subCatsWrap}>
-                    {children.length === 0 ? (
-                      <Text style={styles.noSubHint}>暂无二级分类，点击右上角“+ 子分类”添加</Text>
-                    ) : (
-                      children.map((sub) => (
-                        <Pressable
-                          key={sub.id}
-                          style={styles.subCatPill}
-                          onPress={() => openEditCat(sub)}
-                          onLongPress={() => {
-                            if (!sub.isSystem) setConfirmDeleteCat(sub);
-                          }}
-                        >
-                          <Text style={styles.subCatPillText}>
-                            {sub.icon} {sub.name}
-                          </Text>
-                          {!sub.isSystem && (
-                            <Pressable
-                              hitSlop={6}
-                              onPress={() => setConfirmDeleteCat(sub)}
-                            >
-                              <Text style={styles.subDeleteMark}>✕</Text>
-                            </Pressable>
-                          )}
-                        </Pressable>
-                      ))
-                    )}
-                  </View>
-                </View>
+                <Pressable
+                  key={item.key}
+                  style={[
+                    styles.catTypeBtn,
+                    active && { backgroundColor: item.color },
+                  ]}
+                  onPress={() => setCatType(item.key)}
+                >
+                  <Text
+                    style={[
+                      styles.catTypeText,
+                      active && { color: COLORS.textInverse },
+                    ]}
+                    numberOfLines={1}
+                  >
+                    {item.label}
+                  </Text>
+                </Pressable>
               );
             })}
+          </View>
+
+          <View style={styles.catTypeRow}>
+            <Text style={[styles.catSubHint, dragState && { color: COLORS.accent, fontWeight: '700' }]}>
+              {dragState
+                ? '↕ 正在拖动排序，松手自动保存'
+                : catType === 'account'
+                  ? '用于资产页新增/编辑账户时选择账户类型'
+                  : '点击分类可改名或删除 · 长按可拖动排序'}
+            </Text>
+            <Pressable
+              style={styles.addPrimaryBtn}
+              onPress={() =>
+                catType === 'account' ? openCreateAccType('asset') : openCreatePrimaryCat()
+              }
+            >
+              <Text style={styles.addPrimaryBtnText}>
+                {catType === 'account' ? '+ 新增账户类型' : '+ 新增一级分类'}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      )}
+
+      <ScrollView
+        scrollEnabled={!dragState}
+        contentContainerStyle={[
+          styles.scrollContent,
+          section === 'categories' && styles.scrollContentAfterFixed,
+        ]}
+        showsVerticalScrollIndicator={false}
+      >
+        {section === 'categories' && (
+          <>
+
+            {catType === 'account' ? (
+              <>
+                {(
+                  [
+                    { kind: 'asset' as const, title: '资产账户类型', items: assetAccountTypes },
+                    {
+                      kind: 'liability' as const,
+                      title: '信用 / 负债账户类型',
+                      items: liabilityAccountTypes,
+                    },
+                  ] as const
+                ).map((group) => (
+                  <View key={group.kind} style={styles.catCard}>
+                    <View style={styles.catCardHeader}>
+                      <Text style={styles.catParentName}>{group.title}</Text>
+                      <Pressable onPress={() => openCreateAccType(group.kind)}>
+                        <Text style={styles.linkAction}>+ 新增</Text>
+                      </Pressable>
+                    </View>
+                    {group.items.length === 0 ? (
+                      <Text style={styles.noSubHint}>暂无类型</Text>
+                    ) : (
+                      group.items.map((t) => {
+                        const usedCount = snapshot.accounts.filter(
+                          (a) => !a.isArchived && a.subType === t.id
+                        ).length;
+                        return (
+                          <View key={t.id} style={styles.tagManageRow}>
+                            <View style={styles.tagLeft}>
+                              <Text style={styles.catParentIcon}>{t.icon}</Text>
+                              <Text style={styles.tagManageName}>{t.name}</Text>
+                              {t.isSystem && (
+                                <View style={styles.sysBadge}>
+                                  <Text style={styles.sysBadgeText}>内置</Text>
+                                </View>
+                              )}
+                              {usedCount > 0 && (
+                                <Text style={styles.accTypeUsageText}>{usedCount} 个账户</Text>
+                              )}
+                            </View>
+                            <View style={styles.catHeaderActions}>
+                              <Pressable onPress={() => openEditAccType(t)}>
+                                <Text style={styles.linkActionMuted}>编辑</Text>
+                              </Pressable>
+                              {!t.isSystem && (
+                                <Pressable onPress={() => setConfirmDeleteAccType(t)}>
+                                  <Text
+                                    style={[styles.linkActionMuted, { color: COLORS.danger }]}
+                                  >
+                                    删除
+                                  </Text>
+                                </Pressable>
+                              )}
+                            </View>
+                          </View>
+                        );
+                      })
+                    )}
+                  </View>
+                ))}
+              </>
+            ) : (
+              displayedPrimaryCategories.map((parent) => {
+                const rawChildren = snapshot.categories
+                  .filter((c) => !c.isArchived && c.parentId === parent.id)
+                  .sort((a, b) => a.sortOrder - b.sortOrder);
+                const children =
+                  dragState?.kind === 'secondary' && dragState.parentId === parent.id
+                    ? dragState.order
+                        .map((id) => rawChildren.find((c) => c.id === id))
+                        .filter((c): c is Category => Boolean(c))
+                    : rawChildren;
+                const isDraggingParent =
+                  dragState?.kind === 'primary' && dragState.draggingId === parent.id;
+
+                return (
+                  <View
+                    key={parent.id}
+                    style={[styles.catCard, isDraggingParent && styles.catCardDragging]}
+                    onLayout={(e) => {
+                      const { y, height } = e.nativeEvent.layout;
+                      primaryLayoutsRef.current[parent.id] = { y, height };
+                    }}
+                  >
+                    <View style={styles.catCardHeader}>
+                      <Pressable
+                        style={({ pressed }) => [
+                          styles.catTitleWrap,
+                          { flex: 1 },
+                          pressed && !dragState && { opacity: 0.7 },
+                        ]}
+                        delayLongPress={240}
+                        onPressIn={(e) => {
+                          lastTouchRef.current = {
+                            pageX: e.nativeEvent.pageX,
+                            pageY: e.nativeEvent.pageY,
+                          };
+                        }}
+                        onPress={() => openEditCat(parent)}
+                        onLongPress={() => startPrimaryDrag(parent.id)}
+                      >
+                        <Text style={styles.catParentIcon}>{parent.icon}</Text>
+                        <Text style={styles.catParentName}>{parent.name}</Text>
+                        {parent.isSystem && (
+                          <View style={styles.sysBadge}>
+                            <Text style={styles.sysBadgeText}>系统</Text>
+                          </View>
+                        )}
+                      </Pressable>
+
+                      <View style={styles.catHeaderActions}>
+                        <Pressable onPress={() => openCreateSubCat(parent)}>
+                          <Text style={styles.linkAction}>+ 子分类</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+
+                    <View style={styles.subCatsWrap}>
+                      {children.length === 0 ? (
+                        <Text style={styles.noSubHint}>暂无二级分类，点击右上角“+ 子分类”添加</Text>
+                      ) : (
+                        children.map((sub) => {
+                          const isDraggingSub =
+                            dragState?.kind === 'secondary' && dragState.draggingId === sub.id;
+                          return (
+                            <Pressable
+                              key={sub.id}
+                              style={[styles.subCatPill, isDraggingSub && styles.subCatPillDragging]}
+                              delayLongPress={240}
+                              onLayout={(e) => {
+                                const { x, y, width, height } = e.nativeEvent.layout;
+                                if (!subLayoutsRef.current[parent.id]) {
+                                  subLayoutsRef.current[parent.id] = {};
+                                }
+                                subLayoutsRef.current[parent.id]![sub.id] = { x, y, width, height };
+                              }}
+                              onPressIn={(e) => {
+                                lastTouchRef.current = {
+                                  pageX: e.nativeEvent.pageX,
+                                  pageY: e.nativeEvent.pageY,
+                                };
+                              }}
+                              onPress={() => openEditCat(sub)}
+                              onLongPress={() =>
+                                startSecondaryDrag(
+                                  parent.id,
+                                  sub.id,
+                                  rawChildren.map((c) => c.id)
+                                )
+                              }
+                            >
+                              <Text
+                                style={[
+                                  styles.subCatPillText,
+                                  isDraggingSub && { color: COLORS.accent, fontWeight: '700' },
+                                ]}
+                              >
+                                {sub.name}
+                              </Text>
+                            </Pressable>
+                          );
+                        })
+                      )}
+                    </View>
+                  </View>
+                );
+              })
+            )}
           </>
         )}
 
@@ -395,6 +785,68 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
                   </View>
                 </View>
               ))
+            )}
+          </View>
+        )}
+
+        {section === 'merchants' && (
+          <View style={styles.sectionCard}>
+            <View style={styles.cardHeaderRow}>
+              <View style={{ flex: 1, marginRight: 8 }}>
+                <Text style={styles.cardTitle}>常用商户管理</Text>
+                <Text style={styles.cardDesc}>
+                  记账时可快速点选，重命名会自动同步到历史账单与商户统计
+                </Text>
+              </View>
+              <Pressable
+                style={styles.addPrimaryBtn}
+                onPress={() => {
+                  setEditingMerchant(null);
+                  setMerchantNameInput('');
+                  setShowMerchantModal(true);
+                }}
+              >
+                <Text style={styles.addPrimaryBtnText}>+ 新增商户</Text>
+              </Pressable>
+            </View>
+
+            {activeMerchants.length === 0 ? (
+              <Text style={styles.noSubHint}>
+                暂无商户，可点击右上角新增，或在记账时输入商户名自动收录
+              </Text>
+            ) : (
+              activeMerchants.map((m) => {
+                const txCount = snapshot.transactions.filter(
+                  (tx) => tx.merchant === m.name
+                ).length;
+                return (
+                  <View key={m.id} style={styles.tagManageRow}>
+                    <View style={styles.tagLeft}>
+                      <Text style={{ fontSize: 15 }}>🏪</Text>
+                      <Text style={styles.tagManageName}>{m.name}</Text>
+                      {txCount > 0 && (
+                        <Text style={styles.accTypeUsageText}>{txCount} 笔</Text>
+                      )}
+                    </View>
+                    <View style={styles.catHeaderActions}>
+                      <Pressable
+                        onPress={() => {
+                          setEditingMerchant(m);
+                          setMerchantNameInput(m.name);
+                          setShowMerchantModal(true);
+                        }}
+                      >
+                        <Text style={styles.linkActionMuted}>重命名</Text>
+                      </Pressable>
+                      <Pressable onPress={() => setConfirmDeleteMerchant(m)}>
+                        <Text style={[styles.linkActionMuted, { color: COLORS.danger }]}>
+                          删除
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                );
+              })
             )}
           </View>
         )}
@@ -456,28 +908,50 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
                 <View style={styles.subCatsWrap}>
                   <Pressable
                     style={styles.subCatPill}
-                    onPress={() => {
-                      setCloudBaseUrl('https://dashscope.aliyuncs.com/compatible-mode/v1');
-                      setCloudModel('qwen-vl-max');
-                    }}
+                    onPress={() =>
+                      applyCloudPreset('https://open.bigmodel.cn/api/paas/v4', 'glm-4v-flash')
+                    }
+                  >
+                    <Text style={styles.subCatPillText}>智谱 AI (免费 glm-4v-flash)</Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.subCatPill}
+                    onPress={() =>
+                      applyCloudPreset(
+                        'https://api-inference.modelscope.cn/v1',
+                        'Qwen/Qwen2.5-VL-72B-Instruct'
+                      )
+                    }
+                  >
+                    <Text style={styles.subCatPillText}>魔搭社区 (免费额度 Qwen-VL)</Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.subCatPill}
+                    onPress={() =>
+                      applyCloudPreset(
+                        'https://dashscope.aliyuncs.com/compatible-mode/v1',
+                        'qwen-vl-max'
+                      )
+                    }
                   >
                     <Text style={styles.subCatPillText}>阿里云百炼 (Qwen-VL)</Text>
                   </Pressable>
                   <Pressable
                     style={styles.subCatPill}
-                    onPress={() => {
-                      setCloudBaseUrl('https://api.siliconflow.cn/v1');
-                      setCloudModel('Qwen/Qwen2.5-VL-72B-Instruct');
-                    }}
+                    onPress={() =>
+                      applyCloudPreset(
+                        'https://generativelanguage.googleapis.com/v1beta/openai',
+                        'gemini-2.5-flash'
+                      )
+                    }
                   >
-                    <Text style={styles.subCatPillText}>硅基流动 (SiliconFlow)</Text>
+                    <Text style={styles.subCatPillText}>Google Gemini (AI Studio)</Text>
                   </Pressable>
                   <Pressable
                     style={styles.subCatPill}
-                    onPress={() => {
-                      setCloudBaseUrl('https://api.openai.com/v1');
-                      setCloudModel('gpt-4o-mini');
-                    }}
+                    onPress={() =>
+                      applyCloudPreset('https://api.openai.com/v1', 'gpt-4o-mini')
+                    }
                   >
                     <Text style={styles.subCatPillText}>OpenAI 兼容</Text>
                   </Pressable>
@@ -489,7 +963,7 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
                   value={cloudBaseUrl}
                   onChangeText={setCloudBaseUrl}
                   autoCapitalize="none"
-                  placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
+                  placeholder="https://open.bigmodel.cn/api/paas/v4"
                   placeholderTextColor={COLORS.textMuted}
                 />
 
@@ -499,7 +973,7 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
                   value={cloudModel}
                   onChangeText={setCloudModel}
                   autoCapitalize="none"
-                  placeholder="qwen-vl-max"
+                  placeholder="glm-4v-flash"
                   placeholderTextColor={COLORS.textMuted}
                 />
 
@@ -507,35 +981,194 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
                 <TextInput
                   style={styles.input}
                   value={cloudApiKey}
-                  onChangeText={setCloudApiKey}
+                  onChangeText={(val) => {
+                    const wasEmpty = cloudApiKey.trim().length === 0;
+                    setCloudApiKey(val);
+                    // 首次填入 Key 时自动打开开关；用户手动关闭开关后再保存则保持关闭
+                    if (wasEmpty && val.trim().length > 0 && !snapshot.cloudOcrConfig?.apiKey) {
+                      setCloudEnabled(true);
+                    }
+                  }}
                   autoCapitalize="none"
                   secureTextEntry
-                  placeholder="sk-..."
+                  placeholder="填写服务商 API Key"
                   placeholderTextColor={COLORS.textMuted}
                 />
 
-                <Pressable
-                  style={[styles.backupPrimaryBtn, { marginTop: 6 }]}
-                  onPress={() => {
-                    const hasKey = cloudApiKey.trim().length > 0;
-                    const nextEnabled = hasKey ? cloudEnabled || true : false;
-                    setCloudEnabled(nextEnabled);
-                    ledgerActions.saveCloudOcrConfig({
-                      enabled: nextEnabled,
-                      baseUrl: cloudBaseUrl.trim(),
-                      apiKey: cloudApiKey.trim(),
-                      model: cloudModel.trim() || 'qwen-vl-max',
-                    });
-                    showToast(
-                      nextEnabled
-                        ? '识图 API 配置已保存到本机并启用'
-                        : '识图配置已保存（未填写 Key 已保持关闭）',
-                      'success'
-                    );
-                  }}
-                >
-                  <Text style={styles.backupPrimaryText}>保存识图配置</Text>
-                </Pressable>
+                {(() => {
+                  const matchedProfile = resolveOcrPromptProfile(cloudModel, cloudBaseUrl);
+                  const isPromptCustomized =
+                    cloudPromptInput.trim().length > 0 &&
+                    cloudPromptInput.trim() !== matchedProfile.template.trim();
+
+                  return (
+                    <View style={{ marginTop: 6, gap: 6 }}>
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <Text style={[styles.fieldLabel, { marginTop: 0 }]}>
+                          识图提示词（当前匹配：{matchedProfile.name}
+                          {isPromptCustomized ? ' · 已自定义' : ' · 默认'}）
+                        </Text>
+                        <Pressable
+                          onPress={() => {
+                            const defPrompt = getDefaultOcrPrompt(cloudModel, cloudBaseUrl);
+                            setCloudPromptInput(defPrompt);
+                            setCloudCustomPromptsMap((prev) => {
+                              const next = { ...prev };
+                              delete next[matchedProfile.id];
+                              return next;
+                            });
+                            showToast(
+                              `已还原「${matchedProfile.name}」默认提示词（点击保存生效）`,
+                              'info'
+                            );
+                          }}
+                        >
+                          <Text style={styles.linkAction}>↺ 一键还原默认</Text>
+                        </Pressable>
+                      </View>
+
+                      <View style={styles.subCatsWrap}>
+                        {OCR_PROMPT_PROFILE_LIST.map((p) => (
+                          <Pressable
+                            key={p.id}
+                            style={[
+                              styles.subCatPill,
+                              matchedProfile.id === p.id && {
+                                borderColor: COLORS.accent,
+                                backgroundColor: COLORS.accentSoft,
+                              },
+                            ]}
+                            onPress={() => {
+                              setCloudPromptInput(p.template);
+                              showToast(`已载入「${p.name}」默认模板`, 'info');
+                            }}
+                          >
+                            <Text
+                              style={[
+                                styles.subCatPillText,
+                                matchedProfile.id === p.id && { color: COLORS.accent },
+                              ]}
+                            >
+                              {p.name}
+                            </Text>
+                          </Pressable>
+                        ))}
+                      </View>
+
+                      <TextInput
+                        style={[
+                          styles.input,
+                          {
+                            height: 180,
+                            textAlignVertical: 'top',
+                            fontSize: 12,
+                            lineHeight: 18,
+                          },
+                        ]}
+                        value={cloudPromptInput}
+                        onChangeText={setCloudPromptInput}
+                        multiline
+                        placeholder="可自由修改提示词；留空保存将自动使用当前模型内置默认提示词"
+                        placeholderTextColor={COLORS.textMuted}
+                      />
+
+                      <Text style={{ fontSize: 11, color: COLORS.textMuted, lineHeight: 16 }}>
+                        支持动态变量：
+                        {OCR_PROMPT_PLACEHOLDERS.map((v) => v.key).join('、')}
+                        （运行时自动替换为当前时间与你的账户/分类列表）。
+                      </Text>
+                    </View>
+                  );
+                })()}
+
+                <View style={{ flexDirection: 'row', gap: 10, marginTop: 10 }}>
+                  <Pressable
+                    style={[
+                      styles.backupPrimaryBtn,
+                      { flex: 1, backgroundColor: COLORS.primarySoft },
+                      testingCloudOcr && { opacity: 0.6 },
+                    ]}
+                    disabled={testingCloudOcr}
+                    onPress={async () => {
+                      setTestingCloudOcr(true);
+                      try {
+                        const res = await testCloudOcrConnection({
+                          enabled: true,
+                          baseUrl: cloudBaseUrl.trim(),
+                          apiKey: cloudApiKey.trim(),
+                          model: cloudModel.trim() || 'glm-4v-flash',
+                        });
+                        showToast(res.message, res.ok ? 'success' : 'error');
+                      } finally {
+                        setTestingCloudOcr(false);
+                      }
+                    }}
+                  >
+                    <Text style={[styles.backupPrimaryText, { color: COLORS.textPrimary }]}>
+                      {testingCloudOcr ? '测试中...' : '测试连接'}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    style={[styles.backupPrimaryBtn, { flex: 1 }]}
+                    onPress={() => {
+                      const hasKey = cloudApiKey.trim().length > 0;
+                      const nextEnabled = hasKey ? cloudEnabled : false;
+                      const trimmedBaseUrl = cloudBaseUrl.trim();
+                      const trimmedModel = cloudModel.trim() || 'glm-4v-flash';
+                      const matchedProfile = resolveOcrPromptProfile(
+                        trimmedModel,
+                        trimmedBaseUrl
+                      );
+                      const trimmedPrompt = cloudPromptInput.trim();
+                      const isCustom =
+                        trimmedPrompt.length > 0 &&
+                        trimmedPrompt !== matchedProfile.template.trim();
+
+                      const nextCustomMap: Record<string, string> = {
+                        ...cloudCustomPromptsMap,
+                      };
+                      if (isCustom) {
+                        nextCustomMap[matchedProfile.id] = trimmedPrompt;
+                      } else {
+                        delete nextCustomMap[matchedProfile.id];
+                      }
+
+                      setCloudEnabled(nextEnabled);
+                      setCloudCustomPromptsMap(nextCustomMap);
+                      if (!trimmedPrompt) {
+                        setCloudPromptInput(matchedProfile.template);
+                      }
+
+                      ledgerActions.saveCloudOcrConfig({
+                        enabled: nextEnabled,
+                        baseUrl: trimmedBaseUrl,
+                        apiKey: cloudApiKey.trim(),
+                        model: trimmedModel,
+                        customPrompt: isCustom ? trimmedPrompt : undefined,
+                        customPromptsByModel:
+                          Object.keys(nextCustomMap).length > 0 ? nextCustomMap : undefined,
+                      });
+                      showToast(
+                        nextEnabled
+                          ? `识图配置与提示词已保存${isCustom ? '（自定义提示词生效）' : '（使用内置默认提示词）'}`
+                          : hasKey
+                            ? '识图配置已保存（云端兜底开关当前为关闭）'
+                            : '识图配置已保存（未填写 Key 已保持关闭）',
+                        'success'
+                      );
+                    }}
+                  >
+                    <Text style={styles.backupPrimaryText}>保存识图配置</Text>
+                  </Pressable>
+                </View>
               </View>
 
               <View style={styles.sectionCard}>
@@ -634,18 +1267,28 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
         animationType="slide"
         onRequestClose={() => setShowCatModal(false)}
       >
-        <Pressable style={styles.backdrop} onPress={() => setShowCatModal(false)}>
+        <Pressable
+          style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onPress={() => setShowCatModal(false)}
+        >
           <Pressable style={styles.modalCard} onPress={(e) => e.stopPropagation()}>
             <Text style={styles.modalTitle}>
               {editingCat
                 ? `编辑分类「${editingCat.name}」`
                 : parentCatForNew
                   ? `在「${parentCatForNew.name}」下新增二级分类`
-                  : `新增一级${catType === 'income' ? '收入' : '支出'}分类`}
+                  : `新增一级${
+                      catType === 'income'
+                        ? '收入'
+                        : catType === 'transfer'
+                          ? '转账'
+                          : '支出'
+                    }分类`}
             </Text>
 
             <Text style={styles.fieldLabel}>分类名称</Text>
-            <TextInput
+            <AutoFocusTextInput
+              focusWhen={showCatModal}
               style={styles.input}
               value={catNameInput}
               onChangeText={setCatNameInput}
@@ -653,20 +1296,36 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
               placeholderTextColor={COLORS.textMuted}
             />
 
-            <Text style={styles.fieldLabel}>选择图标</Text>
-            <View style={styles.iconGrid}>
-              {PRESET_CATEGORY_ICONS.map((ic) => (
-                <Pressable
-                  key={ic}
-                  style={[styles.iconBox, catIconInput === ic && styles.iconBoxActive]}
-                  onPress={() => setCatIconInput(ic)}
-                >
-                  <Text style={{ fontSize: 18 }}>{ic}</Text>
-                </Pressable>
-              ))}
-            </View>
+            {!parentCatForNew && !editingCat?.parentId && (
+              <>
+                <Text style={styles.fieldLabel}>选择图标</Text>
+                <View style={styles.iconGrid}>
+                  {PRESET_CATEGORY_ICONS.map((ic) => (
+                    <Pressable
+                      key={ic}
+                      style={[styles.iconBox, catIconInput === ic && styles.iconBoxActive]}
+                      onPress={() => setCatIconInput(ic)}
+                    >
+                      <Text style={{ fontSize: 18 }}>{ic}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              </>
+            )}
 
             <View style={styles.modalBtns}>
+              {editingCat && !editingCat.isSystem && (
+                <Pressable
+                  style={[styles.modalBtn, { backgroundColor: '#FEE2E2' }]}
+                  onPress={() => {
+                    const target = editingCat;
+                    setShowCatModal(false);
+                    setConfirmDeleteCat(target);
+                  }}
+                >
+                  <Text style={[styles.cancelBtnText, { color: COLORS.danger }]}>删除</Text>
+                </Pressable>
+              )}
               <Pressable
                 style={[styles.modalBtn, { backgroundColor: COLORS.primarySoft }]}
                 onPress={() => setShowCatModal(false)}
@@ -684,6 +1343,99 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
         </Pressable>
       </Modal>
 
+      {/* 新增/编辑账户分类（账户类型）弹窗 */}
+      <Modal
+        visible={showAccTypeModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowAccTypeModal(false)}
+      >
+        <Pressable
+          style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onPress={() => setShowAccTypeModal(false)}
+        >
+          <Pressable style={styles.modalCard} onPress={(e) => e.stopPropagation()}>
+            <Text style={styles.modalTitle}>
+              {editingAccType ? `编辑账户类型「${editingAccType.name}」` : '新增账户类型'}
+            </Text>
+
+            <Text style={styles.fieldLabel}>所属大类</Text>
+            <View style={styles.accKindSegment}>
+              <Pressable
+                style={[
+                  styles.accKindBtn,
+                  accTypeKindInput === 'asset' && styles.accKindBtnActive,
+                ]}
+                onPress={() => setAccTypeKindInput('asset')}
+              >
+                <Text
+                  style={[
+                    styles.accKindBtnText,
+                    accTypeKindInput === 'asset' && styles.accKindBtnTextActive,
+                  ]}
+                >
+                  资产账户
+                </Text>
+              </Pressable>
+              <Pressable
+                style={[
+                  styles.accKindBtn,
+                  accTypeKindInput === 'liability' && styles.accKindBtnActive,
+                ]}
+                onPress={() => setAccTypeKindInput('liability')}
+              >
+                <Text
+                  style={[
+                    styles.accKindBtnText,
+                    accTypeKindInput === 'liability' && styles.accKindBtnTextActive,
+                  ]}
+                >
+                  信用 / 负债账户
+                </Text>
+              </Pressable>
+            </View>
+
+            <Text style={styles.fieldLabel}>类型名称</Text>
+            <AutoFocusTextInput
+              focusWhen={showAccTypeModal}
+              style={styles.input}
+              value={accTypeNameInput}
+              onChangeText={setAccTypeNameInput}
+              placeholder="例如：基金理财、公积金、数字钱包"
+              placeholderTextColor={COLORS.textMuted}
+            />
+
+            <Text style={styles.fieldLabel}>选择图标</Text>
+            <View style={styles.iconGrid}>
+              {PRESET_ACCOUNT_TYPE_ICONS.map((ic) => (
+                <Pressable
+                  key={ic}
+                  style={[styles.iconBox, accTypeIconInput === ic && styles.iconBoxActive]}
+                  onPress={() => setAccTypeIconInput(ic)}
+                >
+                  <Text style={{ fontSize: 18 }}>{ic}</Text>
+                </Pressable>
+              ))}
+            </View>
+
+            <View style={styles.modalBtns}>
+              <Pressable
+                style={[styles.modalBtn, { backgroundColor: COLORS.primarySoft }]}
+                onPress={() => setShowAccTypeModal(false)}
+              >
+                <Text style={styles.cancelBtnText}>取消</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.modalBtn, { backgroundColor: COLORS.primary }]}
+                onPress={handleSaveAccType}
+              >
+                <Text style={styles.saveBtnText}>保存</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
       {/* 新增/编辑标签弹窗 */}
       <Modal
         visible={showTagModal}
@@ -691,12 +1443,16 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
         animationType="slide"
         onRequestClose={() => setShowTagModal(false)}
       >
-        <Pressable style={styles.backdrop} onPress={() => setShowTagModal(false)}>
+        <Pressable
+          style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onPress={() => setShowTagModal(false)}
+        >
           <Pressable style={styles.modalCard} onPress={(e) => e.stopPropagation()}>
             <Text style={styles.modalTitle}>{editingTag ? '编辑标签' : '新增标签'}</Text>
 
             <Text style={styles.fieldLabel}>标签名称（无需输入 #）</Text>
-            <TextInput
+            <AutoFocusTextInput
+              focusWhen={showTagModal}
               style={styles.input}
               value={tagNameInput}
               onChangeText={setTagNameInput}
@@ -737,6 +1493,48 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
         </Pressable>
       </Modal>
 
+      {/* 新增/编辑商户弹窗 */}
+      <Modal
+        visible={showMerchantModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowMerchantModal(false)}
+      >
+        <Pressable
+          style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onPress={() => setShowMerchantModal(false)}
+        >
+          <Pressable style={styles.modalCard} onPress={(e) => e.stopPropagation()}>
+            <Text style={styles.modalTitle}>{editingMerchant ? '重命名商户' : '新增商户'}</Text>
+
+            <Text style={styles.fieldLabel}>商户名称</Text>
+            <AutoFocusTextInput
+              focusWhen={showMerchantModal}
+              style={styles.input}
+              value={merchantNameInput}
+              onChangeText={setMerchantNameInput}
+              placeholder="例如：瑞幸咖啡、盒马鲜生、山姆"
+              placeholderTextColor={COLORS.textMuted}
+            />
+
+            <View style={styles.modalBtns}>
+              <Pressable
+                style={[styles.modalBtn, { backgroundColor: COLORS.primarySoft }]}
+                onPress={() => setShowMerchantModal(false)}
+              >
+                <Text style={styles.cancelBtnText}>取消</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.modalBtn, { backgroundColor: COLORS.primary }]}
+                onPress={handleSaveMerchant}
+              >
+                <Text style={styles.saveBtnText}>保存</Text>
+              </Pressable>
+            </View>
+          </Pressable>
+        </Pressable>
+      </Modal>
+
       {/* JSON 备份查看 / 导入弹窗 */}
       <Modal
         visible={showBackupModal !== null}
@@ -744,7 +1542,10 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
         animationType="slide"
         onRequestClose={() => setShowBackupModal(null)}
       >
-        <Pressable style={styles.backdrop} onPress={() => setShowBackupModal(null)}>
+        <Pressable
+          style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onPress={() => setShowBackupModal(null)}
+        >
           <Pressable style={styles.modalCard} onPress={(e) => e.stopPropagation()}>
             <Text style={styles.modalTitle}>
               {showBackupModal === 'export' ? '备份 JSON 数据' : '从备份 JSON 恢复账本'}
@@ -787,6 +1588,29 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
       </Modal>
 
       <ConfirmDialog
+        visible={confirmDeleteAccType !== null}
+        title="删除账户类型"
+        message={
+          confirmDeleteAccType
+            ? `确认删除账户类型「${confirmDeleteAccType.name}」吗？`
+            : ''
+        }
+        confirmLabel="确认删除"
+        destructive
+        onCancel={() => setConfirmDeleteAccType(null)}
+        onConfirm={() => {
+          if (!confirmDeleteAccType) return;
+          try {
+            ledgerActions.deleteAccountType(confirmDeleteAccType.id);
+            showToast('账户类型已删除', 'success');
+          } catch (err: any) {
+            showToast(err?.message || '删除失败', 'error');
+          }
+          setConfirmDeleteAccType(null);
+        }}
+      />
+
+      <ConfirmDialog
         visible={confirmDeleteCat !== null}
         title="删除分类"
         message={
@@ -806,6 +1630,25 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
             showToast(err?.message || '操作失败', 'error');
           }
           setConfirmDeleteCat(null);
+        }}
+      />
+
+      <ConfirmDialog
+        visible={confirmDeleteMerchant !== null}
+        title="删除商户"
+        message={
+          confirmDeleteMerchant
+            ? `确认从常用商户列表移除「${confirmDeleteMerchant.name}」吗？（已记录的历史账单商户文字不会丢失）`
+            : ''
+        }
+        confirmLabel="确认删除"
+        destructive
+        onCancel={() => setConfirmDeleteMerchant(null)}
+        onConfirm={() => {
+          if (!confirmDeleteMerchant) return;
+          ledgerActions.deleteMerchant(confirmDeleteMerchant.id);
+          setConfirmDeleteMerchant(null);
+          showToast('商户已删除', 'success');
         }}
       />
 
@@ -847,8 +1690,8 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.bgCanvas,
   },
   topSwitchWrap: {
-    paddingHorizontal: 16,
-    paddingTop: 12,
+    paddingHorizontal: 10,
+    paddingTop: 8,
   },
   topSwitch: {
     flexDirection: 'row',
@@ -858,7 +1701,7 @@ const styles = StyleSheet.create({
   },
   topSwitchBtn: {
     flex: 1,
-    paddingVertical: 8,
+    paddingVertical: 5,
     borderRadius: 10,
     alignItems: 'center',
   },
@@ -875,36 +1718,83 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   scrollContent: {
-    padding: 16,
-    paddingBottom: 105,
-    gap: 12,
+    padding: 10,
+    paddingBottom: 68,
+    gap: 8,
+  },
+  catFixedHeader: {
+    paddingHorizontal: 10,
+    paddingTop: 8,
+    paddingBottom: 6,
+    gap: 6,
+    backgroundColor: COLORS.bgCanvas,
+  },
+  scrollContentAfterFixed: {
+    paddingTop: 2,
   },
   catTypeRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
+  },
+  catSubHint: {
+    fontSize: 12,
+    color: COLORS.textMuted,
+    flex: 1,
   },
   catTypeSwitch: {
     flexDirection: 'row',
     backgroundColor: COLORS.bgCard,
     borderRadius: 11,
     padding: 3,
-    gap: 4,
+    gap: 3,
   },
   catTypeBtn: {
-    paddingHorizontal: 14,
-    paddingVertical: 7,
+    flex: 1,
+    paddingHorizontal: 4,
+    paddingVertical: 6,
     borderRadius: 9,
+    alignItems: 'center',
   },
   catTypeText: {
-    fontSize: 13,
+    fontSize: 12,
     fontWeight: '700',
     color: COLORS.textSecondary,
   },
+  accTypeUsageText: {
+    fontSize: 11,
+    color: COLORS.textMuted,
+    marginLeft: 4,
+  },
+  accKindSegment: {
+    flexDirection: 'row',
+    backgroundColor: COLORS.bgMuted,
+    borderRadius: 10,
+    padding: 3,
+    gap: 4,
+  },
+  accKindBtn: {
+    flex: 1,
+    paddingVertical: 7,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  accKindBtnActive: {
+    backgroundColor: COLORS.primary,
+  },
+  accKindBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
+  },
+  accKindBtnTextActive: {
+    color: COLORS.textInverse,
+  },
   addPrimaryBtn: {
     backgroundColor: COLORS.primary,
-    paddingHorizontal: 13,
-    paddingVertical: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 5,
     borderRadius: 10,
   },
   addPrimaryBtnText: {
@@ -914,21 +1804,32 @@ const styles = StyleSheet.create({
   },
   catCard: {
     backgroundColor: COLORS.bgCard,
-    borderRadius: 16,
-    padding: 14,
+    borderRadius: 12,
+    padding: 9,
+    borderWidth: 1.5,
+    borderColor: 'transparent',
+  },
+  catCardDragging: {
+    borderColor: COLORS.accent,
+    backgroundColor: COLORS.accentSoft,
+  },
+  subCatPillDragging: {
+    borderColor: COLORS.accent,
+    backgroundColor: COLORS.accentSoft,
+    borderWidth: 1.5,
   },
   catCardHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingBottom: 10,
+    paddingBottom: 6,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.divider,
   },
   catTitleWrap: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 5,
   },
   catParentIcon: {
     fontSize: 20,
@@ -940,7 +1841,7 @@ const styles = StyleSheet.create({
   },
   sysBadge: {
     backgroundColor: COLORS.primarySoft,
-    paddingHorizontal: 6,
+    paddingHorizontal: 4,
     paddingVertical: 2,
     borderRadius: 5,
   },
@@ -952,7 +1853,7 @@ const styles = StyleSheet.create({
   catHeaderActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+    gap: 8,
   },
   linkAction: {
     fontSize: 12,
@@ -967,8 +1868,8 @@ const styles = StyleSheet.create({
   subCatsWrap: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
-    paddingTop: 10,
+    gap: 5,
+    paddingTop: 6,
   },
   noSubHint: {
     fontSize: 12,
@@ -977,12 +1878,12 @@ const styles = StyleSheet.create({
   subCatPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 4,
     backgroundColor: COLORS.bgMuted,
     borderWidth: 1,
     borderColor: COLORS.border,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 4,
     borderRadius: 9,
   },
   subCatPillText: {
@@ -996,15 +1897,15 @@ const styles = StyleSheet.create({
   },
   sectionCard: {
     backgroundColor: COLORS.bgCard,
-    borderRadius: 18,
-    padding: 16,
-    gap: 12,
+    borderRadius: 12,
+    padding: 10,
+    gap: 8,
   },
   cardHeaderRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'flex-start',
-    gap: 10,
+    gap: 6,
   },
   cardTitle: {
     fontSize: 16,
@@ -1021,14 +1922,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingVertical: 11,
+    paddingVertical: 7,
     borderTopWidth: 1,
     borderTopColor: COLORS.divider,
   },
   tagLeft: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 6,
   },
   tagColorDot: {
     width: 12,
@@ -1042,14 +1943,14 @@ const styles = StyleSheet.create({
   },
   statsGrid: {
     flexDirection: 'row',
-    gap: 10,
-    marginTop: 4,
+    gap: 6,
+    marginTop: 3,
   },
   statBox: {
     flex: 1,
     backgroundColor: COLORS.bgMuted,
     borderRadius: 12,
-    padding: 12,
+    padding: 8,
     alignItems: 'center',
   },
   statNum: {
@@ -1060,15 +1961,15 @@ const styles = StyleSheet.create({
   statLabel: {
     fontSize: 11,
     color: COLORS.textMuted,
-    marginTop: 4,
+    marginTop: 3,
   },
   backupBtnsCol: {
-    gap: 10,
-    marginTop: 4,
+    gap: 6,
+    marginTop: 3,
   },
   backupPrimaryBtn: {
     backgroundColor: COLORS.primary,
-    paddingVertical: 13,
+    paddingVertical: 8,
     borderRadius: 12,
     alignItems: 'center',
   },
@@ -1079,7 +1980,7 @@ const styles = StyleSheet.create({
   },
   backupSecondaryBtn: {
     backgroundColor: COLORS.primarySoft,
-    paddingVertical: 12,
+    paddingVertical: 8,
     borderRadius: 12,
     alignItems: 'center',
   },
@@ -1092,7 +1993,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#FCA5A5',
     backgroundColor: '#FEF2F2',
-    paddingVertical: 11,
+    paddingVertical: 7,
     borderRadius: 12,
     alignItems: 'center',
   },
@@ -1102,8 +2003,8 @@ const styles = StyleSheet.create({
     color: COLORS.danger,
   },
   ocrStatusBanner: {
-    paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
     borderRadius: 11,
   },
   ocrStatusText: {
@@ -1124,36 +2025,36 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.bgCard,
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
-    padding: 20,
-    paddingBottom: 32,
+    padding: 13,
+    paddingBottom: 21,
   },
   modalTitle: {
     fontSize: 17,
     fontWeight: '700',
     color: COLORS.textPrimary,
-    marginBottom: 8,
+    marginBottom: 5,
   },
   fieldLabel: {
     fontSize: 13,
     fontWeight: '600',
     color: COLORS.textSecondary,
-    marginTop: 10,
-    marginBottom: 6,
+    marginTop: 6,
+    marginBottom: 4,
   },
   input: {
     backgroundColor: COLORS.bgMuted,
     borderWidth: 1,
     borderColor: COLORS.border,
     borderRadius: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
     fontSize: 15,
     color: COLORS.textPrimary,
   },
   iconGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
+    gap: 5,
   },
   iconBox: {
     width: 38,
@@ -1170,38 +2071,38 @@ const styles = StyleSheet.create({
   },
   colorRow: {
     flexDirection: 'row',
-    gap: 12,
-    marginTop: 4,
+    gap: 8,
+    marginTop: 3,
   },
   colorCircle: {
     width: 32,
     height: 32,
-    borderRadius: 16,
+    borderRadius: 12,
   },
   colorCircleActive: {
     borderWidth: 3,
     borderColor: COLORS.textPrimary,
   },
   jsonTextArea: {
-    marginTop: 10,
+    marginTop: 6,
     height: 190,
     backgroundColor: COLORS.bgMuted,
     borderWidth: 1,
     borderColor: COLORS.border,
     borderRadius: 12,
-    padding: 12,
+    padding: 8,
     fontSize: 12,
     color: COLORS.textPrimary,
     textAlignVertical: 'top',
   },
   modalBtns: {
     flexDirection: 'row',
-    gap: 10,
-    marginTop: 18,
+    gap: 6,
+    marginTop: 12,
   },
   modalBtn: {
     flex: 1,
-    paddingVertical: 12,
+    paddingVertical: 8,
     borderRadius: 12,
     alignItems: 'center',
   },

@@ -9,8 +9,10 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { AutoFocusTextInput, useKeyboardHeight } from '../components/AutoFocusTextInput';
 import { ConfirmDialog, ToastBanner } from '../components/ConfirmDialog';
-import { ACCOUNT_SUBTYPE_META, COLORS } from '../constants/theme';
+import { COLORS } from '../constants/theme';
+import { getAccountTypeMeta, getAccountTypes } from '../engine/v3Engine';
 import { computeNetWorthSummary } from '../engine/ledgerEngine';
 import { ledgerActions } from '../store/ledgerStore';
 import { Account, AccountKind, AccountSubType, LedgerSnapshot } from '../types/ledger';
@@ -21,15 +23,6 @@ export interface AssetsScreenProps {
   onViewAccountTransactions: (accountId: string) => void;
   onOpenReimbursementModal: () => void;
 }
-
-const SUBTYPE_OPTIONS: AccountSubType[] = [
-  'ewallet',
-  'debit_card',
-  'cash',
-  'credit_card',
-  'credit_pay',
-  'other',
-];
 
 const ACCOUNT_ICONS = ['💬', '💙', '💳', '💵', '🏦', '🛍️', '🪙', '🧧', '📈', '🗂️'];
 
@@ -50,11 +43,15 @@ export function AssetsScreen({
   );
 
   const assetAccounts = useMemo(
-    () => activeAccounts.filter((a) => a.kind === 'asset'),
+    () => activeAccounts.filter((a) => a.kind === 'asset' && !a.isHidden),
     [activeAccounts]
   );
   const liabilityAccounts = useMemo(
-    () => activeAccounts.filter((a) => a.kind === 'liability'),
+    () => activeAccounts.filter((a) => a.kind === 'liability' && !a.isHidden),
+    [activeAccounts]
+  );
+  const hiddenAccounts = useMemo(
+    () => activeAccounts.filter((a) => Boolean(a.isHidden)),
     [activeAccounts]
   );
 
@@ -78,6 +75,9 @@ export function AssetsScreen({
   const [formIcon, setFormIcon] = useState('💳');
   const [formInitialInput, setFormInitialInput] = useState('0');
   const [formIncludeNetWorth, setFormIncludeNetWorth] = useState(true);
+  const [formIsHidden, setFormIsHidden] = useState(false);
+  const [formBillingDayInput, setFormBillingDayInput] = useState('');
+  const [formRepaymentDayInput, setFormRepaymentDayInput] = useState('');
 
   // 平账弹窗状态
   const [showAdjustModal, setShowAdjustModal] = useState(false);
@@ -85,7 +85,9 @@ export function AssetsScreen({
   const [adjustLiabilityIsDebt, setAdjustLiabilityIsDebt] = useState(true);
   const [adjustNote, setAdjustNote] = useState('');
 
+  const [showHidden, setShowHidden] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  const keyboardHeight = useKeyboardHeight(showFormModal || showAdjustModal);
   const [confirmDeleteAcc, setConfirmDeleteAcc] = useState<Account | null>(null);
   const [toastMsg, setToastMsg] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(null);
 
@@ -94,15 +96,25 @@ export function AssetsScreen({
     setTimeout(() => setToastMsg(null), 2600);
   };
 
+  const accountTypes = useMemo(() => getAccountTypes(snapshot), [snapshot]);
+  const pickDefaultSubType = (kind: AccountKind): string => {
+    const preferred = kind === 'asset' ? 'debit_card' : 'credit_card';
+    const ofKind = accountTypes.filter((t) => t.kind === kind);
+    return (ofKind.find((t) => t.id === preferred) ?? ofKind[0])?.id ?? preferred;
+  };
+
   const openCreateAccount = (defaultKind: AccountKind = 'asset') => {
-    const defaultSub: AccountSubType = defaultKind === 'asset' ? 'debit_card' : 'credit_card';
+    const defaultSub = pickDefaultSubType(defaultKind);
     setEditingAccount(null);
     setFormName('');
     setFormKind(defaultKind);
     setFormSubType(defaultSub);
-    setFormIcon(ACCOUNT_SUBTYPE_META[defaultSub].icon);
+    setFormIcon(getAccountTypeMeta(accountTypes, defaultSub).icon);
     setFormInitialInput('');
     setFormIncludeNetWorth(true);
+    setFormIsHidden(false);
+    setFormBillingDayInput('');
+    setFormRepaymentDayInput('');
     setShowFormModal(true);
   };
 
@@ -115,6 +127,9 @@ export function AssetsScreen({
     setFormIcon(acc.icon);
     setFormInitialInput(centsToPlainInput(Math.abs(acc.initialBalance)));
     setFormIncludeNetWorth(acc.includeInNetWorth);
+    setFormIsHidden(Boolean(acc.isHidden));
+    setFormBillingDayInput(acc.billingDay ? String(acc.billingDay) : '');
+    setFormRepaymentDayInput(acc.repaymentDay ? String(acc.repaymentDay) : '');
     setShowFormModal(true);
   };
 
@@ -133,8 +148,26 @@ export function AssetsScreen({
     setShowAdjustModal(true);
   };
 
+  const parseOptionalDayInput = (raw: string, label: string): number | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (!/^\d+$/.test(trimmed)) {
+      throw new Error(`${label}请输入 1~31 的整数`);
+    }
+    const n = Number(trimmed);
+    if (n < 1 || n > 31) {
+      throw new Error(`${label}必须在 1~31 之间`);
+    }
+    return n;
+  };
+
   const handleSaveAccountForm = () => {
     try {
+      const billingDay =
+        formKind === 'liability' ? parseOptionalDayInput(formBillingDayInput, '账单日') : null;
+      const repaymentDay =
+        formKind === 'liability' ? parseOptionalDayInput(formRepaymentDayInput, '还款日') : null;
+
       if (editingAccount) {
         ledgerActions.updateAccount({
           id: editingAccount.id,
@@ -142,8 +175,11 @@ export function AssetsScreen({
           kind: formKind,
           subType: formSubType,
           icon: formIcon,
-          color: ACCOUNT_SUBTYPE_META[formSubType].color,
+          color: getAccountTypeMeta(accountTypes, formSubType).color,
           includeInNetWorth: formIncludeNetWorth,
+          isHidden: formIsHidden,
+          billingDay,
+          repaymentDay,
         });
         showToast('账户信息已更新', 'success');
       } else {
@@ -160,8 +196,11 @@ export function AssetsScreen({
           subType: formSubType,
           initialBalance: signedInitial,
           icon: formIcon,
-          color: ACCOUNT_SUBTYPE_META[formSubType].color,
+          color: getAccountTypeMeta(accountTypes, formSubType).color,
           includeInNetWorth: formIncludeNetWorth,
+          isHidden: formIsHidden,
+          billingDay,
+          repaymentDay,
         });
         showToast('新账户已创建', 'success');
       }
@@ -238,13 +277,26 @@ export function AssetsScreen({
         <View style={styles.accountMeta}>
           <View style={styles.accountTitleRow}>
             <Text style={styles.accountName}>{acc.name}</Text>
+            {acc.isHidden && (
+              <View style={styles.excludedBadge}>
+                <Text style={styles.excludedBadgeText}>已隐藏</Text>
+              </View>
+            )}
             {!acc.includeInNetWorth && (
               <View style={styles.excludedBadge}>
                 <Text style={styles.excludedBadgeText}>不计净资产</Text>
               </View>
             )}
           </View>
-          <Text style={styles.accountSubLabel}>{ACCOUNT_SUBTYPE_META[acc.subType].label}</Text>
+          <Text style={styles.accountSubLabel} numberOfLines={1}>
+            {[
+              getAccountTypeMeta(accountTypes, acc.subType).name,
+              acc.kind === 'liability' && acc.billingDay ? `账单日 ${acc.billingDay}日` : null,
+              acc.kind === 'liability' && acc.repaymentDay ? `还款日 ${acc.repaymentDay}日` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
+          </Text>
         </View>
         <View style={styles.accountRight}>
           <Text style={[styles.accountBalance, { color: balanceColor }]}>{balanceLabel}</Text>
@@ -336,6 +388,25 @@ export function AssetsScreen({
             liabilityAccounts.map(renderAccountRow)
           )}
         </View>
+
+        {/* 已隐藏账户折叠区 */}
+        {hiddenAccounts.length > 0 && (
+          <View style={styles.archivedWrap}>
+            <Pressable
+              style={styles.archivedToggle}
+              onPress={() => setShowHidden((prev) => !prev)}
+            >
+              <Text style={styles.archivedToggleText}>
+                {showHidden ? '收起' : '查看'}已隐藏账户 ({hiddenAccounts.length})
+              </Text>
+            </Pressable>
+            {showHidden && (
+              <View style={styles.sectionCard}>
+                {hiddenAccounts.map(renderAccountRow)}
+              </View>
+            )}
+          </View>
+        )}
 
         {/* 已归档账户恢复入口 */}
         {archivedAccounts.length > 0 && (
@@ -429,6 +500,28 @@ export function AssetsScreen({
                 <Pressable
                   style={styles.sheetItem}
                   onPress={() => {
+                    const nextHidden = !selectedAccount.isHidden;
+                    ledgerActions.updateAccount({
+                      id: selectedAccount.id,
+                      isHidden: nextHidden,
+                    });
+                    setShowActionSheet(false);
+                    showToast(
+                      nextHidden
+                        ? `已隐藏「${selectedAccount.name}」`
+                        : `已恢复显示「${selectedAccount.name}」`,
+                      'success'
+                    );
+                  }}
+                >
+                  <Text style={styles.sheetItemText}>
+                    {selectedAccount.isHidden ? '👁️ 取消隐藏该账户' : '🙈 隐藏该账户'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  style={styles.sheetItem}
+                  onPress={() => {
                     setShowActionSheet(false);
                     setConfirmDeleteAcc(selectedAccount);
                   }}
@@ -450,7 +543,10 @@ export function AssetsScreen({
         animationType="slide"
         onRequestClose={() => setShowAdjustModal(false)}
       >
-        <Pressable style={styles.sheetBackdrop} onPress={() => setShowAdjustModal(false)}>
+        <Pressable
+          style={[styles.sheetBackdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onPress={() => setShowAdjustModal(false)}
+        >
           <Pressable style={styles.formModal} onPress={(e) => e.stopPropagation()}>
             {selectedAccount && (
               <>
@@ -503,7 +599,8 @@ export function AssetsScreen({
                       : '真实溢缴余额 (元)'
                     : '真实账户余额 (元)'}
                 </Text>
-                <TextInput
+                <AutoFocusTextInput
+                  focusWhen={showAdjustModal && selectedAccount !== null}
                   style={styles.input}
                   value={adjustInput}
                   onChangeText={setAdjustInput}
@@ -560,8 +657,12 @@ export function AssetsScreen({
         animationType="slide"
         onRequestClose={() => setShowFormModal(false)}
       >
-        <Pressable style={styles.sheetBackdrop} onPress={() => setShowFormModal(false)}>
-          <Pressable style={styles.formModal} onPress={(e) => e.stopPropagation()}>
+        <Pressable
+          style={[styles.sheetBackdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onPress={() => setShowFormModal(false)}
+        >
+          <Pressable style={[styles.formModal, { maxHeight: '88%' }]} onPress={(e) => e.stopPropagation()}>
+            <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
             <Text style={styles.modalTitle}>{editingAccount ? '编辑账户' : '新增账户'}</Text>
 
             <View style={styles.segmentRow}>
@@ -569,7 +670,7 @@ export function AssetsScreen({
                 style={[styles.segmentBtn, formKind === 'asset' && styles.segmentBtnActive]}
                 onPress={() => {
                   setFormKind('asset');
-                  setFormSubType('debit_card');
+                  setFormSubType(pickDefaultSubType('asset'));
                 }}
               >
                 <Text
@@ -585,7 +686,7 @@ export function AssetsScreen({
                 style={[styles.segmentBtn, formKind === 'liability' && styles.segmentBtnActive]}
                 onPress={() => {
                   setFormKind('liability');
-                  setFormSubType('credit_card');
+                  setFormSubType(pickDefaultSubType('liability'));
                 }}
               >
                 <Text
@@ -599,31 +700,29 @@ export function AssetsScreen({
               </Pressable>
             </View>
 
-            <Text style={styles.fieldLabel}>账户子类型</Text>
+            <Text style={styles.fieldLabel}>账户类型（可在「管理 › 分类 › 账户分类」中增删）</Text>
             <View style={styles.chipWrap}>
-              {SUBTYPE_OPTIONS.filter(
-                (st) =>
-                  st === 'other' || ACCOUNT_SUBTYPE_META[st].defaultKind === formKind
-              ).map((st) => (
+              {accountTypes.filter((t) => t.kind === formKind).map((t) => (
                 <Pressable
-                  key={st}
-                  style={[styles.chip, formSubType === st && styles.chipActive]}
+                  key={t.id}
+                  style={[styles.chip, formSubType === t.id && styles.chipActive]}
                   onPress={() => {
-                    setFormSubType(st);
+                    setFormSubType(t.id);
                     if (!editingAccount) {
-                      setFormIcon(ACCOUNT_SUBTYPE_META[st].icon);
+                      setFormIcon(t.icon);
                     }
                   }}
                 >
-                  <Text style={[styles.chipText, formSubType === st && styles.chipTextActive]}>
-                    {ACCOUNT_SUBTYPE_META[st].icon} {ACCOUNT_SUBTYPE_META[st].label}
+                  <Text style={[styles.chipText, formSubType === t.id && styles.chipTextActive]}>
+                    {t.icon} {t.name}
                   </Text>
                 </Pressable>
               ))}
             </View>
 
             <Text style={styles.fieldLabel}>账户名称</Text>
-            <TextInput
+            <AutoFocusTextInput
+              focusWhen={showFormModal}
               style={styles.input}
               value={formName}
               onChangeText={setFormName}
@@ -660,9 +759,43 @@ export function AssetsScreen({
               ))}
             </View>
 
+            {formKind === 'liability' && (
+              <View style={styles.creditDaysRow}>
+                <View style={styles.creditDayCol}>
+                  <Text style={styles.fieldLabel}>账单日（每月 1-31 日）</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={formBillingDayInput}
+                    onChangeText={setFormBillingDayInput}
+                    keyboardType="number-pad"
+                    maxLength={2}
+                    placeholder="如 10（选填）"
+                    placeholderTextColor={COLORS.textMuted}
+                  />
+                </View>
+                <View style={styles.creditDayCol}>
+                  <Text style={styles.fieldLabel}>还款日（每月 1-31 日）</Text>
+                  <TextInput
+                    style={styles.input}
+                    value={formRepaymentDayInput}
+                    onChangeText={setFormRepaymentDayInput}
+                    keyboardType="number-pad"
+                    maxLength={2}
+                    placeholder="如 28（选填）"
+                    placeholderTextColor={COLORS.textMuted}
+                  />
+                </View>
+              </View>
+            )}
+
             <View style={styles.switchRow}>
               <Text style={styles.switchLabel}>计入净资产统计</Text>
               <Switch value={formIncludeNetWorth} onValueChange={setFormIncludeNetWorth} />
+            </View>
+
+            <View style={styles.switchRow}>
+              <Text style={styles.switchLabel}>隐藏该账户（不在日常与记账列表显示）</Text>
+              <Switch value={formIsHidden} onValueChange={setFormIsHidden} />
             </View>
 
             <View style={styles.modalActions}>
@@ -679,6 +812,7 @@ export function AssetsScreen({
                 <Text style={styles.modalPrimaryText}>保存</Text>
               </Pressable>
             </View>
+            </ScrollView>
           </Pressable>
         </Pressable>
       </Modal>
@@ -715,14 +849,14 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.bgCanvas,
   },
   scrollContent: {
-    padding: 16,
-    paddingBottom: 100,
-    gap: 14,
+    padding: 10,
+    paddingBottom: 65,
+    gap: 9,
   },
   heroCard: {
     backgroundColor: COLORS.primary,
-    borderRadius: 20,
-    padding: 20,
+    borderRadius: 12,
+    padding: 13,
   },
   heroLabel: {
     fontSize: 13,
@@ -733,13 +867,13 @@ const styles = StyleSheet.create({
     fontSize: 32,
     fontWeight: '800',
     color: COLORS.textInverse,
-    marginTop: 6,
+    marginTop: 4,
     letterSpacing: -0.5,
   },
   heroDivider: {
     height: 1,
     backgroundColor: 'rgba(255,255,255,0.12)',
-    marginVertical: 16,
+    marginVertical: 10,
   },
   heroSubRow: {
     flexDirection: 'row',
@@ -755,12 +889,12 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '700',
     color: COLORS.textInverse,
-    marginTop: 4,
+    marginTop: 3,
   },
   reimburseCard: {
     backgroundColor: COLORS.bgCard,
-    borderRadius: 16,
-    padding: 16,
+    borderRadius: 12,
+    padding: 10,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -770,7 +904,7 @@ const styles = StyleSheet.create({
   reimburseLeft: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
+    gap: 8,
   },
   reimburseIconWrap: {
     width: 40,
@@ -805,15 +939,15 @@ const styles = StyleSheet.create({
   },
   sectionCard: {
     backgroundColor: COLORS.bgCard,
-    borderRadius: 18,
-    paddingVertical: 8,
+    borderRadius: 12,
+    paddingVertical: 5,
   },
   sectionHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
   },
   sectionTitle: {
     fontSize: 15,
@@ -828,14 +962,14 @@ const styles = StyleSheet.create({
   emptyHint: {
     fontSize: 13,
     color: COLORS.textMuted,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
+    paddingHorizontal: 10,
+    paddingVertical: 9,
   },
   accountRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 16,
-    paddingVertical: 13,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
     borderTopWidth: 1,
     borderTopColor: COLORS.divider,
   },
@@ -845,7 +979,7 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
-    marginRight: 12,
+    marginRight: 8,
   },
   accountIcon: {
     fontSize: 20,
@@ -856,7 +990,7 @@ const styles = StyleSheet.create({
   accountTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 4,
   },
   accountName: {
     fontSize: 15,
@@ -865,7 +999,7 @@ const styles = StyleSheet.create({
   },
   excludedBadge: {
     backgroundColor: COLORS.primarySoft,
-    paddingHorizontal: 6,
+    paddingHorizontal: 4,
     paddingVertical: 2,
     borderRadius: 6,
   },
@@ -882,7 +1016,7 @@ const styles = StyleSheet.create({
   accountRight: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 4,
   },
   accountBalance: {
     fontSize: 15,
@@ -893,11 +1027,11 @@ const styles = StyleSheet.create({
     color: COLORS.textMuted,
   },
   archivedWrap: {
-    gap: 8,
+    gap: 5,
   },
   archivedToggle: {
     alignSelf: 'center',
-    paddingVertical: 6,
+    paddingVertical: 4,
   },
   archivedToggleText: {
     fontSize: 13,
@@ -906,8 +1040,8 @@ const styles = StyleSheet.create({
   },
   restoreBtn: {
     backgroundColor: COLORS.accentSoft,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
     borderRadius: 8,
   },
   restoreBtnText: {
@@ -924,15 +1058,15 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.bgCard,
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,
-    paddingHorizontal: 16,
-    paddingTop: 18,
-    paddingBottom: 32,
+    paddingHorizontal: 10,
+    paddingTop: 12,
+    paddingBottom: 21,
   },
   sheetHeader: {
-    paddingBottom: 14,
+    paddingBottom: 9,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.divider,
-    marginBottom: 6,
+    marginBottom: 4,
   },
   sheetTitle: {
     fontSize: 17,
@@ -942,10 +1076,10 @@ const styles = StyleSheet.create({
   sheetSub: {
     fontSize: 13,
     color: COLORS.textSecondary,
-    marginTop: 4,
+    marginTop: 3,
   },
   sheetItem: {
-    paddingVertical: 15,
+    paddingVertical: 10,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.divider,
   },
@@ -958,32 +1092,32 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.bgCard,
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
-    padding: 20,
-    paddingBottom: 32,
+    padding: 13,
+    paddingBottom: 21,
     maxHeight: '88%',
   },
   modalTitle: {
     fontSize: 18,
     fontWeight: '700',
     color: COLORS.textPrimary,
-    marginBottom: 8,
+    marginBottom: 5,
   },
   modalDesc: {
     fontSize: 13,
     color: COLORS.textSecondary,
     lineHeight: 19,
-    marginBottom: 14,
+    marginBottom: 9,
   },
   segmentRow: {
     flexDirection: 'row',
     backgroundColor: COLORS.primarySoft,
     borderRadius: 12,
     padding: 3,
-    marginBottom: 12,
+    marginBottom: 8,
   },
   segmentBtn: {
     flex: 1,
-    paddingVertical: 8,
+    paddingVertical: 5,
     borderRadius: 10,
     alignItems: 'center',
   },
@@ -1002,24 +1136,24 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '600',
     color: COLORS.textSecondary,
-    marginTop: 10,
-    marginBottom: 6,
+    marginTop: 6,
+    marginBottom: 4,
   },
   input: {
     backgroundColor: COLORS.bgMuted,
     borderWidth: 1,
     borderColor: COLORS.border,
     borderRadius: 12,
-    paddingHorizontal: 14,
-    paddingVertical: 11,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
     fontSize: 15,
     color: COLORS.textPrimary,
   },
   deltaPreviewBox: {
-    marginTop: 10,
+    marginTop: 6,
     backgroundColor: COLORS.accentSoft,
-    paddingHorizontal: 12,
-    paddingVertical: 9,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
     borderRadius: 10,
   },
   deltaPreviewText: {
@@ -1029,11 +1163,11 @@ const styles = StyleSheet.create({
   chipWrap: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
+    gap: 5,
   },
   chip: {
-    paddingHorizontal: 11,
-    paddingVertical: 7,
+    paddingHorizontal: 7,
+    paddingVertical: 5,
     borderRadius: 10,
     backgroundColor: COLORS.primarySoft,
   },
@@ -1051,7 +1185,7 @@ const styles = StyleSheet.create({
   iconGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
+    gap: 5,
   },
   iconOption: {
     width: 40,
@@ -1070,22 +1204,32 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: 14,
-    marginBottom: 6,
+    marginTop: 9,
+    marginBottom: 4,
+    gap: 8,
   },
   switchLabel: {
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '600',
     color: COLORS.textPrimary,
+    flex: 1,
+  },
+  creditDaysRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 2,
+  },
+  creditDayCol: {
+    flex: 1,
   },
   modalActions: {
     flexDirection: 'row',
-    gap: 10,
-    marginTop: 18,
+    gap: 6,
+    marginTop: 12,
   },
   modalBtn: {
     flex: 1,
-    paddingVertical: 12,
+    paddingVertical: 8,
     borderRadius: 12,
     alignItems: 'center',
   },

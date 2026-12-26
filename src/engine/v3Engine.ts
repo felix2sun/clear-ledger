@@ -1,7 +1,11 @@
-import { buildDefaultLedgers } from '../constants/seed';
+import { buildDefaultExpenseCategories, buildDefaultLedgers } from '../constants/seed';
+import { ACCOUNT_SUBTYPE_META, COLORS } from '../constants/theme';
 import {
+  AccountKind,
+  AccountTypeDef,
   ALL_LEDGERS_VIEW_ID,
   BudgetRule,
+  Category,
   DEFAULT_LEDGER_ID,
   LedgerBook,
   LedgerSnapshot,
@@ -32,13 +36,215 @@ export function ensureV3Collections(snapshot: LedgerSnapshot, now: number = Date
         ledgers.find((l) => !l.isArchived)?.id ??
         DEFAULT_LEDGER_ID;
 
+  // 账户类型：补齐缺失的内置类型（保留用户对内置类型的改名/改图标）
+  const existingTypes = snapshot.accountTypes ?? [];
+  const accountTypes = [
+    ...existingTypes,
+    ...buildDefaultAccountTypes(now).filter((d) => !existingTypes.some((t) => t.id === d.id)),
+  ];
+
+  // 转账分类：仅首次补充内置分类
+  let categories = snapshot.categories;
+  if (!snapshot.transferCategoriesSeeded) {
+    const defaults = buildDefaultTransferCategories(now).filter(
+      (d) => !categories.some((c) => c.id === d.id)
+    );
+    categories = [...categories, ...defaults];
+  }
+
+  // 新版支出分类体系一次性同步：更新所有支出大类与子类，同时保留已被历史账单/预算/周期引用的旧分类（归档）
+  if (!snapshot.expenseCategoriesV2Synced) {
+    const newExpenses = buildDefaultExpenseCategories(now);
+    const newExpenseIds = new Set(newExpenses.map((c) => c.id));
+    const referencedIds = new Set<string>();
+    for (const tx of snapshot.transactions) {
+      if (tx.categoryId) referencedIds.add(tx.categoryId);
+    }
+    for (const b of snapshot.budgets ?? []) {
+      if (b.primaryCategoryId) referencedIds.add(b.primaryCategoryId);
+    }
+    for (const r of snapshot.recurringRules ?? []) {
+      if (r.categoryId) referencedIds.add(r.categoryId);
+    }
+    // 保留已被引用的旧支出分类的父分类，确保路径完整
+    for (const c of categories) {
+      if (c.type === 'expense' && referencedIds.has(c.id) && c.parentId) {
+        referencedIds.add(c.parentId);
+      }
+    }
+
+    const nonExpenseCategories = categories.filter((c) => c.type !== 'expense');
+    const keptArchivedOldExpenses = categories
+      .filter((c) => c.type === 'expense' && !newExpenseIds.has(c.id) && referencedIds.has(c.id))
+      .map((c) => ({ ...c, isArchived: true, updatedAt: now }));
+
+    categories = [...newExpenses, ...keptArchivedOldExpenses, ...nonExpenseCategories];
+  }
+
+  // 按 id 去重，防止历史数据或外部备份中存在重复分类 ID 触发 SQLite UNIQUE 约束
+  const seenCategoryIds = new Set<string>();
+  categories = categories.filter((c) => {
+    if (seenCategoryIds.has(c.id)) return false;
+    seenCategoryIds.add(c.id);
+    return true;
+  });
+
   return {
     ...snapshot,
     ledgers,
     activeLedgerId: activeId,
     budgets: snapshot.budgets ?? [],
     recurringRules: snapshot.recurringRules ?? [],
+    accountTypes,
+    categories,
+    transferCategoriesSeeded: true,
+    expenseCategoriesV2Synced: true,
   };
+}
+
+// ==================== 账户类型（账户分类） ====================
+
+export function buildDefaultAccountTypes(now: number = Date.now()): AccountTypeDef[] {
+  return (Object.keys(ACCOUNT_SUBTYPE_META) as Array<keyof typeof ACCOUNT_SUBTYPE_META>).map(
+    (key, idx) => ({
+      id: key,
+      name: ACCOUNT_SUBTYPE_META[key].label,
+      icon: ACCOUNT_SUBTYPE_META[key].icon,
+      color: ACCOUNT_SUBTYPE_META[key].color,
+      kind: ACCOUNT_SUBTYPE_META[key].defaultKind,
+      isSystem: true,
+      sortOrder: idx + 1,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+}
+
+/** 读取账户类型列表（已按 sortOrder 排序） */
+export function getAccountTypes(snapshot: LedgerSnapshot): AccountTypeDef[] {
+  const list =
+    snapshot.accountTypes && snapshot.accountTypes.length > 0
+      ? snapshot.accountTypes
+      : buildDefaultAccountTypes();
+  return [...list].sort((a, b) => a.sortOrder - b.sortOrder);
+}
+
+/** 根据 Account.subType 解析展示信息，找不到时回退到「其他」 */
+export function getAccountTypeMeta(
+  accountTypes: AccountTypeDef[] | undefined,
+  subType: string
+): { name: string; icon: string; color: string; kind: AccountKind } {
+  const found = (accountTypes ?? []).find((t) => t.id === subType);
+  if (found) return found;
+  const builtin = (
+    ACCOUNT_SUBTYPE_META as unknown as Record<
+      string,
+      { label: string; icon: string; color: string; defaultKind: AccountKind }
+    >
+  )[subType];
+  if (builtin) {
+    return { name: builtin.label, icon: builtin.icon, color: builtin.color, kind: builtin.defaultKind };
+  }
+  const other = ACCOUNT_SUBTYPE_META.other;
+  return { name: other.label, icon: other.icon, color: other.color, kind: other.defaultKind };
+}
+
+export interface SaveAccountTypeInput {
+  id?: string;
+  name: string;
+  icon: string;
+  kind: AccountKind;
+  color?: string;
+}
+
+export function saveAccountType(
+  snapshot: LedgerSnapshot,
+  input: SaveAccountTypeInput,
+  now: number = Date.now()
+): LedgerSnapshot {
+  const name = input.name.trim();
+  if (!name) throw new Error('请输入账户类型名称');
+  const types = getAccountTypes(snapshot);
+  if (types.some((t) => t.name === name && t.id !== input.id)) {
+    throw new Error('已存在同名账户类型');
+  }
+
+  if (input.id) {
+    const target = types.find((t) => t.id === input.id);
+    if (!target) throw new Error('未找到该账户类型');
+    if (target.kind !== input.kind) {
+      const used = snapshot.accounts.some((a) => !a.isArchived && a.subType === target.id);
+      if (used) throw new Error('已有账户使用该类型，不能修改资产/负债属性');
+    }
+    return {
+      ...snapshot,
+      accountTypes: types.map((t) =>
+        t.id === input.id
+          ? {
+              ...t,
+              name,
+              icon: input.icon || t.icon,
+              color: input.color || t.color,
+              kind: input.kind,
+              updatedAt: now,
+            }
+          : t
+      ),
+    };
+  }
+
+  const maxOrder = types.reduce((m, t) => Math.max(m, t.sortOrder), 0);
+  const created: AccountTypeDef = {
+    id: generateId(),
+    name,
+    icon: input.icon || '🗂️',
+    color: input.color || (input.kind === 'liability' ? '#DC2626' : '#2563EB'),
+    kind: input.kind,
+    isSystem: false,
+    sortOrder: maxOrder + 1,
+    createdAt: now,
+    updatedAt: now,
+  };
+  return { ...snapshot, accountTypes: [...types, created] };
+}
+
+export function deleteAccountType(snapshot: LedgerSnapshot, typeId: string): LedgerSnapshot {
+  const types = getAccountTypes(snapshot);
+  const target = types.find((t) => t.id === typeId);
+  if (!target) throw new Error('未找到该账户类型');
+  if (target.isSystem) throw new Error('内置账户类型不能删除，可修改名称和图标');
+  const usedCount = snapshot.accounts.filter((a) => !a.isArchived && a.subType === typeId).length;
+  if (usedCount > 0) {
+    throw new Error(`有 ${usedCount} 个账户正在使用该类型，请先修改这些账户的类型`);
+  }
+  return { ...snapshot, accountTypes: types.filter((t) => t.id !== typeId) };
+}
+
+// ==================== 内置转账分类 ====================
+
+export function buildDefaultTransferCategories(now: number = Date.now()): Category[] {
+  const defs: Array<[string, string, string]> = [
+    ['cat_tr_credit_repay', '信用卡还款', '💳'],
+    ['cat_tr_topup', '充值提现', '🏧'],
+    ['cat_tr_invest', '理财存取', '📈'],
+    ['cat_tr_loan', '借入借出', '🤝'],
+    ['cat_tr_family', '亲友互转', '👨‍👩‍👧'],
+    ['cat_tr_other', '其他转账', '🔁'],
+  ];
+  return defs.map(([id, name, icon], idx) => ({
+    id,
+    parentId: null,
+    type: 'transfer',
+    name,
+    icon,
+    color: COLORS.transfer,
+    isSystem: false,
+    systemKey: null,
+    isArchived: false,
+    sortOrder: idx + 1,
+    createdAt: now,
+    updatedAt: now,
+  }));
 }
 
 // ==================== 多账本管理 ====================

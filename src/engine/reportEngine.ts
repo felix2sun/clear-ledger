@@ -77,6 +77,157 @@ export interface PeriodReportResult {
   incomeCategories: PrimaryCategoryStatItem[];
 }
 
+export interface MerchantStatItem {
+  merchant: string;
+  expenseAmount: number;
+  incomeAmount: number;
+  reimbursableAmount: number;
+  totalCount: number;
+  categoryBreakdown: TagCategorySlice[];
+  entries: TagTransactionEntry[];
+}
+
+/**
+ * 商户专项统计：与标签专项统计完全同口径。
+ * 支持传入 period（当前月/年）或 null（全部时间累计）。
+ */
+export function computeMerchantReport(
+  snapshot: LedgerSnapshot,
+  period: ReportPeriod | null = null,
+  ledgerId?: string | null
+): MerchantStatItem[] {
+  const filterByLedger = Boolean(ledgerId && ledgerId !== ALL_LEDGERS_VIEW_ID);
+  const refundByParent = new Map<string, number>();
+  for (const tx of snapshot.transactions) {
+    if (tx.type === 'refund' && tx.parentTransactionId) {
+      refundByParent.set(
+        tx.parentTransactionId,
+        (refundByParent.get(tx.parentTransactionId) ?? 0) + tx.amount
+      );
+    }
+  }
+
+  const merchantMap = new Map<
+    string,
+    {
+      expenseAmount: number;
+      incomeAmount: number;
+      reimbursableAmount: number;
+      totalCount: number;
+      catAmountMap: Map<string, number>;
+      entries: TagTransactionEntry[];
+    }
+  >();
+
+  const ensureBucket = (name: string) => {
+    let acc = merchantMap.get(name);
+    if (!acc) {
+      acc = {
+        expenseAmount: 0,
+        incomeAmount: 0,
+        reimbursableAmount: 0,
+        totalCount: 0,
+        catAmountMap: new Map(),
+        entries: [],
+      };
+      merchantMap.set(name, acc);
+    }
+    return acc;
+  };
+
+  for (const m of snapshot.merchants ?? []) {
+    if (!m.isArchived && m.name.trim()) {
+      ensureBucket(m.name.trim());
+    }
+  }
+
+  for (const tx of snapshot.transactions) {
+    if (filterByLedger && getTransactionLedgerId(tx) !== ledgerId) continue;
+    const mName = tx.merchant?.trim() ?? '';
+    if (!mName) continue;
+    if (tx.type === 'refund' || tx.type === 'balance_adjustment') continue;
+    if (period && !isTimestampInPeriod(tx.occurredAt, period)) continue;
+
+    let netAmount = tx.amount;
+    if (tx.type === 'expense') {
+      const refunded = refundByParent.get(tx.id) ?? 0;
+      netAmount = Math.max(0, tx.amount - refunded);
+      if (netAmount <= 0) continue;
+    }
+
+    const isReimbursableAdvance =
+      tx.type === 'expense' && tx.reimbursableStatus !== 'none';
+
+    const acc = ensureBucket(mName);
+    acc.totalCount += 1;
+    acc.entries.push({
+      transaction: tx,
+      netAmount,
+      isReimbursableAdvance,
+    });
+
+    if (tx.type === 'expense') {
+      if (isReimbursableAdvance) {
+        acc.reimbursableAmount += netAmount;
+      } else {
+        acc.expenseAmount += netAmount;
+        const { primary } = resolveCategoryHierarchy(
+          snapshot.categories,
+          tx.categoryId,
+          null,
+          'expense'
+        );
+        acc.catAmountMap.set(
+          primary.id,
+          (acc.catAmountMap.get(primary.id) ?? 0) + netAmount
+        );
+      }
+    } else if (tx.type === 'income') {
+      acc.incomeAmount += netAmount;
+    } else if (tx.type === 'transfer' && tx.feeAmount > 0) {
+      acc.expenseAmount += tx.feeAmount;
+    }
+  }
+
+  const results: MerchantStatItem[] = [];
+  for (const [merchant, stat] of merchantMap.entries()) {
+    const categoryBreakdown: TagCategorySlice[] = Array.from(stat.catAmountMap.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([priId, amt], idx) => {
+        const cat = snapshot.categories.find((c) => c.id === priId);
+        return {
+          primaryCategoryId: priId,
+          name: cat?.name ?? '其他',
+          icon: cat?.icon ?? '📝',
+          color: cat?.color ?? CHART_PALETTE[idx % CHART_PALETTE.length]!,
+          amount: amt,
+          ratio: stat.expenseAmount > 0 ? amt / stat.expenseAmount : 0,
+        };
+      });
+
+    const sortedEntries = [...stat.entries].sort(
+      (a, b) => b.netAmount - a.netAmount || b.transaction.occurredAt - a.transaction.occurredAt
+    );
+
+    results.push({
+      merchant,
+      expenseAmount: stat.expenseAmount,
+      incomeAmount: stat.incomeAmount,
+      reimbursableAmount: stat.reimbursableAmount,
+      totalCount: stat.totalCount,
+      categoryBreakdown,
+      entries: sortedEntries,
+    });
+  }
+
+  return results.sort(
+    (a, b) =>
+      b.expenseAmount - a.expenseAmount ||
+      b.reimbursableAmount - a.reimbursableAmount ||
+      b.totalCount - a.totalCount
+  );
+}
+
 export interface TagCategorySlice {
   primaryCategoryId: string;
   name: string;

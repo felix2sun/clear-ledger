@@ -18,6 +18,8 @@ const DB_NAME = 'jianzhang_v1.db';
 
 class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
   private dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+  /** 串行化所有 SQLite 写入，避免并发 saveSnapshot 互相穿插进同一个 withTransactionAsync 触发 UNIQUE 冲突 */
+  private writeQueue: Promise<void> = Promise.resolve();
 
   private async getDb(): Promise<SQLite.SQLiteDatabase> {
     if (!this.dbPromise) {
@@ -88,6 +90,9 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         color TEXT NOT NULL,
         include_in_net_worth INTEGER NOT NULL,
         is_archived INTEGER NOT NULL,
+        is_hidden INTEGER NOT NULL DEFAULT 0,
+        billing_day INTEGER,
+        repayment_day INTEGER,
         sort_order INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
@@ -130,6 +135,7 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         reimbursable_status TEXT NOT NULL,
         currency TEXT NOT NULL,
         occurred_at INTEGER NOT NULL,
+        merchant TEXT NOT NULL DEFAULT '',
         note TEXT NOT NULL,
         external_ref TEXT,
         created_at INTEGER NOT NULL,
@@ -167,6 +173,26 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
     } catch {
       // already migrated
     }
+    try {
+      await db.execAsync('ALTER TABLE accounts ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0;');
+    } catch {
+      // already migrated
+    }
+    try {
+      await db.execAsync('ALTER TABLE accounts ADD COLUMN billing_day INTEGER;');
+    } catch {
+      // already migrated
+    }
+    try {
+      await db.execAsync('ALTER TABLE accounts ADD COLUMN repayment_day INTEGER;');
+    } catch {
+      // already migrated
+    }
+    try {
+      await db.execAsync("ALTER TABLE transactions ADD COLUMN merchant TEXT NOT NULL DEFAULT '';");
+    } catch {
+      // already migrated
+    }
 
     return db;
   }
@@ -196,6 +222,28 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         merchantCategoryMap = JSON.parse(rawMerchantMap);
       } catch {
         merchantCategoryMap = {};
+      }
+    }
+
+    let accountTypes: LedgerSnapshot['accountTypes'] = undefined;
+    const rawAccountTypes = metaMap.get('account_types');
+    if (rawAccountTypes) {
+      try {
+        accountTypes = JSON.parse(rawAccountTypes);
+      } catch {
+        accountTypes = undefined;
+      }
+    }
+    const transferCategoriesSeeded = metaMap.get('transfer_categories_seeded') === '1';
+    const expenseCategoriesV2Synced = metaMap.get('expense_categories_v2_synced') === '1';
+
+    let merchants: LedgerSnapshot['merchants'] = [];
+    const rawMerchants = metaMap.get('merchants');
+    if (rawMerchants) {
+      try {
+        merchants = JSON.parse(rawMerchants);
+      } catch {
+        merchants = [];
       }
     }
 
@@ -302,6 +350,9 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
       color: r.color,
       includeInNetWorth: Boolean(r.include_in_net_worth),
       isArchived: Boolean(r.is_archived),
+      isHidden: Boolean(r.is_hidden),
+      billingDay: r.billing_day ?? null,
+      repaymentDay: r.repayment_day ?? null,
       sortOrder: r.sort_order,
       createdAt: r.created_at,
       updatedAt: r.updated_at,
@@ -344,6 +395,7 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
       reimbursableStatus: r.reimbursable_status,
       currency: r.currency,
       occurredAt: r.occurred_at,
+      merchant: r.merchant ?? '',
       note: r.note,
       tagIds: tagMap.get(r.id) ?? [],
       externalRef: r.external_ref ?? null,
@@ -368,14 +420,25 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
       accounts,
       categories,
       tags,
+      merchants,
       transactions,
       reimbursementItems,
       merchantCategoryMap,
       cloudOcrConfig,
+      accountTypes,
+      transferCategoriesSeeded,
+      expenseCategoriesV2Synced,
     };
   }
 
   async saveSnapshot(snapshot: LedgerSnapshot): Promise<void> {
+    const run = this.writeQueue.then(() => this.saveSnapshotSerial(snapshot));
+    // 无论成功或失败都推进队列，避免某次失败永久卡死后续写入
+    this.writeQueue = run.catch(() => {});
+    return run;
+  }
+
+  private async saveSnapshotSerial(snapshot: LedgerSnapshot): Promise<void> {
     const db = await this.getDb();
     await db.withTransactionAsync(async () => {
       await db.runAsync('DELETE FROM app_meta');
@@ -408,6 +471,34 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
           'INSERT INTO app_meta (key, value) VALUES (?, ?)',
           'merchant_category_map',
           JSON.stringify(snapshot.merchantCategoryMap)
+        );
+      }
+      if (snapshot.accountTypes && snapshot.accountTypes.length > 0) {
+        await db.runAsync(
+          'INSERT INTO app_meta (key, value) VALUES (?, ?)',
+          'account_types',
+          JSON.stringify(snapshot.accountTypes)
+        );
+      }
+      if (snapshot.transferCategoriesSeeded) {
+        await db.runAsync(
+          'INSERT INTO app_meta (key, value) VALUES (?, ?)',
+          'transfer_categories_seeded',
+          '1'
+        );
+      }
+      if (snapshot.expenseCategoriesV2Synced) {
+        await db.runAsync(
+          'INSERT INTO app_meta (key, value) VALUES (?, ?)',
+          'expense_categories_v2_synced',
+          '1'
+        );
+      }
+      if (snapshot.merchants && snapshot.merchants.length > 0) {
+        await db.runAsync(
+          'INSERT INTO app_meta (key, value) VALUES (?, ?)',
+          'merchants',
+          JSON.stringify(snapshot.merchants)
         );
       }
       if (snapshot.cloudOcrConfig) {
@@ -477,8 +568,9 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         await db.runAsync(
           `INSERT INTO accounts (
             id, name, kind, sub_type, initial_balance, current_balance,
-            currency, icon, color, include_in_net_worth, is_archived, sort_order, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            currency, icon, color, include_in_net_worth, is_archived,
+            is_hidden, billing_day, repayment_day, sort_order, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           a.id,
           a.name,
           a.kind,
@@ -490,6 +582,9 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
           a.color,
           a.includeInNetWorth ? 1 : 0,
           a.isArchived ? 1 : 0,
+          a.isHidden ? 1 : 0,
+          a.billingDay ?? null,
+          a.repaymentDay ?? null,
           a.sortOrder,
           a.createdAt,
           a.updatedAt
@@ -498,7 +593,7 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
 
       for (const c of snapshot.categories) {
         await db.runAsync(
-          `INSERT INTO categories (
+          `INSERT OR REPLACE INTO categories (
             id, parent_id, type, name, icon, color, is_system, system_key, is_archived, sort_order, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           c.id,
@@ -533,8 +628,8 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         await db.runAsync(
           `INSERT INTO transactions (
             id, ledger_id, type, amount, fee_amount, account_id, to_account_id, category_id,
-            parent_transaction_id, reimbursable_status, currency, occurred_at, note, external_ref, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            parent_transaction_id, reimbursable_status, currency, occurred_at, merchant, note, external_ref, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           tx.id,
           tx.ledgerId || DEFAULT_LEDGER_ID,
           tx.type,
@@ -547,6 +642,7 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
           tx.reimbursableStatus,
           tx.currency,
           tx.occurredAt,
+          tx.merchant ?? '',
           tx.note,
           tx.externalRef ?? null,
           tx.createdAt,

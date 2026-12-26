@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { COLORS } from '../constants/theme';
 import { shiftMonth } from '../utils/date';
+import { QuickModal } from './QuickModal';
 
 export interface DateTimePickerModalProps {
   visible: boolean;
@@ -9,6 +10,8 @@ export interface DateTimePickerModalProps {
   accentColor?: string;
   onConfirm: (timestamp: number) => void;
   onClose: () => void;
+  /** 已处于 Modal 内部时传 true：直接覆盖在父弹层上，不再创建嵌套原生 Modal，打开零延迟 */
+  inline?: boolean;
 }
 
 const WEEK_HEADERS = ['日', '一', '二', '三', '四', '五', '六'];
@@ -21,6 +24,7 @@ export function DateTimePickerModal({
   accentColor = COLORS.primary,
   onConfirm,
   onClose,
+  inline = false,
 }: DateTimePickerModalProps) {
   const [viewYear, setViewYear] = useState(2026);
   const [viewMonth, setViewMonth] = useState(12);
@@ -105,9 +109,12 @@ export function DateTimePickerModal({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <View style={styles.backdrop}>
-        <Pressable style={styles.backdropTouch} onPress={onClose} />
+    <QuickModal
+      visible={visible}
+      inline={inline}
+      onRequestClose={onClose}
+      contentStyle={styles.cardWrap}
+    >
         <View style={styles.card}>
           {/* 顶部标题与预览 */}
           <View style={styles.headerRow}>
@@ -196,7 +203,7 @@ export function DateTimePickerModal({
                 <Pressable
                   key={`day-${day}`}
                   style={styles.dayCell}
-                  onPress={() => {
+                  onPressIn={() => {
                     setSelectedYear(viewYear);
                     setSelectedMonth(viewMonth);
                     setSelectedDay(day);
@@ -305,8 +312,7 @@ export function DateTimePickerModal({
             </Pressable>
           </View>
         </View>
-      </View>
-    </Modal>
+    </QuickModal>
   );
 }
 
@@ -326,6 +332,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingTop: 16,
     paddingBottom: 26,
+    flexShrink: 1,
+  },
+  cardWrap: {
     maxHeight: '90%',
   },
   headerRow: {

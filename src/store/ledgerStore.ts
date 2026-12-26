@@ -13,13 +13,16 @@ import {
   createRefund,
   createTransfer,
   CreateAccountInput,
+  deleteMerchant,
   deleteOrArchiveAccount,
   deleteTag,
   deleteTransaction,
   recalculateAccounts,
+  reorderCategories,
   resolveWritableLedgerId,
   saveCategory,
   SaveCategoryInput,
+  saveMerchant,
   saveTag,
   settleReimbursements,
   updateAccount,
@@ -28,11 +31,14 @@ import {
   validateAndNormalizeBackup,
 } from '../engine/ledgerEngine';
 import {
+  deleteAccountType,
   deleteOrArchiveLedgerBook,
   deleteRecurringRule,
   ensureV3Collections,
   processDueRecurringRules,
   runRecurringRuleNow,
+  saveAccountType,
+  SaveAccountTypeInput,
   saveLedgerBook,
   saveRecurringRule,
   SaveRecurringRuleInput,
@@ -78,15 +84,35 @@ function emitChange() {
   }
 }
 
+let isPersisting = false;
+let pendingSnapshot: LedgerSnapshot | null = null;
+
 async function persistSnapshot(nextSnapshot: LedgerSnapshot) {
+  pendingSnapshot = nextSnapshot;
+  if (isPersisting) {
+    return;
+  }
+  isPersisting = true;
   try {
-    await storage.saveSnapshot(nextSnapshot);
+    while (pendingSnapshot) {
+      const toSave = pendingSnapshot;
+      pendingSnapshot = null;
+      await storage.saveSnapshot(toSave);
+    }
   } catch (err: any) {
     state = {
       ...state,
       error: err?.message ?? '保存数据到本地数据库失败',
     };
     emitChange();
+  } finally {
+    isPersisting = false;
+    // 若异常退出时期间又有新状态进来，继续刷盘
+    if (pendingSnapshot) {
+      const retrySnap = pendingSnapshot;
+      pendingSnapshot = null;
+      void persistSnapshot(retrySnap);
+    }
   }
 }
 
@@ -114,9 +140,13 @@ export const ledgerActions = {
             ...loaded,
             accounts: recalculateAccounts(loaded.accounts, loaded.transactions),
           });
+          const needsMigrationSave =
+            !loaded.expenseCategoriesV2Synced ||
+            !loaded.transferCategoriesSeeded ||
+            !loaded.accountTypes?.length;
           // 启动时自动扫描并补齐到期的周期记账规则
           const dueRes = processDueRecurringRules(base);
-          if (dueRes.generatedCount > 0) {
+          if (dueRes.generatedCount > 0 || needsMigrationSave) {
             await storage.saveSnapshot(dueRes.snapshot);
           }
           state = {
@@ -129,7 +159,7 @@ export const ledgerActions = {
                 : null,
           };
         } else {
-          const fresh = createInitialSnapshot();
+          const fresh = ensureV3Collections(createInitialSnapshot());
           await storage.saveSnapshot(fresh);
           state = {
             ready: true,
@@ -141,7 +171,7 @@ export const ledgerActions = {
       } catch (err: any) {
         state = {
           ready: true,
-          snapshot: createInitialSnapshot(),
+          snapshot: ensureV3Collections(createInitialSnapshot()),
           error: err?.message ?? '读取本地账本失败，已使用默认账本初始化',
           autoRecurringNotice: null,
         };
@@ -249,8 +279,20 @@ export const ledgerActions = {
     commitSnapshot(saveCategory(state.snapshot, input));
   },
 
+  saveAccountType(input: SaveAccountTypeInput) {
+    commitSnapshot(saveAccountType(state.snapshot, input));
+  },
+
+  deleteAccountType(typeId: string) {
+    commitSnapshot(deleteAccountType(state.snapshot, typeId));
+  },
+
   archiveOrDeleteCategory(categoryId: string) {
     commitSnapshot(archiveOrDeleteCategory(state.snapshot, categoryId));
+  },
+
+  reorderCategories(orderedIds: string[]) {
+    commitSnapshot(reorderCategories(state.snapshot, orderedIds));
   },
 
   saveTag(input: { id?: string; name: string; color: string }) {
@@ -259,6 +301,14 @@ export const ledgerActions = {
 
   deleteTag(tagId: string) {
     commitSnapshot(deleteTag(state.snapshot, tagId));
+  },
+
+  saveMerchant(input: { id?: string; name: string }) {
+    commitSnapshot(saveMerchant(state.snapshot, input));
+  },
+
+  deleteMerchant(merchantId: string) {
+    commitSnapshot(deleteMerchant(state.snapshot, merchantId));
   },
 
   saveCloudOcrConfig(config: CloudOcrConfig) {
@@ -297,6 +347,7 @@ export const ledgerActions = {
           fromAccountId: d.accountId,
           toAccountId: d.toAccountId,
           occurredAt: d.occurredAt,
+          merchant: d.merchant,
           note: d.note,
         });
       } else if (d.type === 'expense' || d.type === 'income') {
@@ -313,6 +364,7 @@ export const ledgerActions = {
             accountId: d.accountId,
             categoryId: fallbackCat,
             occurredAt: d.occurredAt,
+            merchant: d.merchant,
             note: d.note,
           });
           const mKey = normalizeMerchantKey(d.merchant).toLowerCase();
@@ -340,20 +392,35 @@ export const ledgerActions = {
   },
 
   exportBackupJson(): string {
+    const sanitizedCloudOcr = state.snapshot.cloudOcrConfig
+      ? {
+          ...state.snapshot.cloudOcrConfig,
+          enabled: false,
+          apiKey: '',
+        }
+      : undefined;
     const payload: LedgerSnapshot = {
       ...state.snapshot,
+      cloudOcrConfig: sanitizedCloudOcr,
       exportedAt: Date.now(),
     };
     return JSON.stringify(payload, null, 2);
   },
 
   importBackupJson(rawJson: string) {
-    const normalized = validateAndNormalizeBackup(rawJson);
-    commitSnapshot(normalized);
+    const normalized = ensureV3Collections(validateAndNormalizeBackup(rawJson));
+    const existingCloudOcr = state.snapshot.cloudOcrConfig;
+    const merged: LedgerSnapshot = {
+      ...normalized,
+      cloudOcrConfig: normalized.cloudOcrConfig?.apiKey?.trim()
+        ? normalized.cloudOcrConfig
+        : existingCloudOcr,
+    };
+    commitSnapshot(merged);
   },
 
   resetAllData() {
-    const fresh = createInitialSnapshot();
+    const fresh = ensureV3Collections(createInitialSnapshot());
     commitSnapshot(fresh);
   },
 };

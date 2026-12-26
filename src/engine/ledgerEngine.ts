@@ -12,6 +12,7 @@ import {
   CreateTransferInput,
   DEFAULT_LEDGER_ID,
   LedgerSnapshot,
+  Merchant,
   MonthlySummary,
   NetWorthSummary,
   SettleReimbursementInput,
@@ -159,12 +160,21 @@ export function getCategoryDisplayPath(categories: Category[], categoryId: strin
     primary: parent,
     secondary: cat,
     label: parent ? `${parent.name} · ${cat.name}` : cat.name,
-    icon: cat.icon,
+    icon: parent?.icon || cat.icon,
     color: cat.color || parent?.color || '#64748B',
   };
 }
 
 // ==================== 账户操作 ====================
+
+function normalizeDayOfMonth(day: number | null | undefined, label: string): number | null {
+  if (day === null || day === undefined) return null;
+  const n = Math.trunc(day);
+  if (Number.isNaN(n) || n < 1 || n > 31) {
+    throw new Error(`${label}必须为 1 到 31 之间的整数`);
+  }
+  return n;
+}
 
 export interface CreateAccountInput {
   name: string;
@@ -175,6 +185,9 @@ export interface CreateAccountInput {
   icon: string;
   color: string;
   includeInNetWorth?: boolean;
+  isHidden?: boolean;
+  billingDay?: number | null;
+  repaymentDay?: number | null;
 }
 
 export function addAccount(
@@ -186,6 +199,10 @@ export function addAccount(
   if (!trimmedName) {
     throw new Error('请输入账户名称');
   }
+  const billingDay =
+    input.kind === 'liability' ? normalizeDayOfMonth(input.billingDay, '账单日') : null;
+  const repaymentDay =
+    input.kind === 'liability' ? normalizeDayOfMonth(input.repaymentDay, '还款日') : null;
   const maxOrder = snapshot.accounts.reduce((m, a) => Math.max(m, a.sortOrder), 0);
   const newAcc: Account = {
     id: generateId(),
@@ -199,6 +216,9 @@ export function addAccount(
     color: input.color || '#2563EB',
     includeInNetWorth: input.includeInNetWorth ?? true,
     isArchived: false,
+    isHidden: Boolean(input.isHidden),
+    billingDay,
+    repaymentDay,
     sortOrder: maxOrder + 1,
     createdAt: now,
     updatedAt: now,
@@ -220,6 +240,9 @@ export interface UpdateAccountInput {
   color?: string;
   includeInNetWorth?: boolean;
   isArchived?: boolean;
+  isHidden?: boolean;
+  billingDay?: number | null;
+  repaymentDay?: number | null;
 }
 
 export function updateAccount(
@@ -235,17 +258,34 @@ export function updateAccount(
   if (!nextName) {
     throw new Error('账户名称不能为空');
   }
+  const nextKind = input.kind ?? exists.kind;
+  const nextBillingDay =
+    nextKind === 'liability'
+      ? input.billingDay !== undefined
+        ? normalizeDayOfMonth(input.billingDay, '账单日')
+        : exists.billingDay ?? null
+      : null;
+  const nextRepaymentDay =
+    nextKind === 'liability'
+      ? input.repaymentDay !== undefined
+        ? normalizeDayOfMonth(input.repaymentDay, '还款日')
+        : exists.repaymentDay ?? null
+      : null;
+
   const nextAccounts = snapshot.accounts.map((a) =>
     a.id === input.id
       ? {
           ...a,
           name: nextName,
-          kind: input.kind ?? a.kind,
+          kind: nextKind,
           subType: input.subType ?? a.subType,
           icon: input.icon ?? a.icon,
           color: input.color ?? a.color,
           includeInNetWorth: input.includeInNetWorth ?? a.includeInNetWorth,
           isArchived: input.isArchived ?? a.isArchived,
+          isHidden: input.isHidden !== undefined ? input.isHidden : Boolean(a.isHidden),
+          billingDay: nextBillingDay,
+          repaymentDay: nextRepaymentDay,
           updatedAt: now,
         }
       : a
@@ -329,6 +369,33 @@ export function adjustAccountBalance(
 
 // ==================== 记账流水操作 ====================
 
+function ensureMerchantInList(
+  merchants: Merchant[] | undefined,
+  merchantName: string | undefined,
+  now: number
+): Merchant[] {
+  const list = merchants ?? [];
+  const name = merchantName?.trim() ?? '';
+  if (!name) return list;
+  const existing = list.find((m) => m.name === name);
+  if (existing) {
+    if (!existing.isArchived) return list;
+    return list.map((m) =>
+      m.id === existing.id ? { ...m, isArchived: false, updatedAt: now } : m
+    );
+  }
+  return [
+    ...list,
+    {
+      id: generateId(),
+      name,
+      isArchived: false,
+      createdAt: now,
+      updatedAt: now,
+    },
+  ];
+}
+
 export function createExpenseOrIncome(
   snapshot: LedgerSnapshot,
   input: CreateExpenseOrIncomeInput,
@@ -360,6 +427,7 @@ export function createExpenseOrIncome(
     reimbursableStatus: input.type === 'expense' && input.reimbursable ? 'pending' : 'none',
     currency: account.currency,
     occurredAt: input.occurredAt,
+    merchant: input.merchant?.trim() ?? '',
     note: input.note?.trim() ?? '',
     tagIds: input.tagIds ?? [],
     externalRef: input.externalRef ?? null,
@@ -371,6 +439,7 @@ export function createExpenseOrIncome(
   return {
     ...snapshot,
     lastUsedAccountId: account.id,
+    merchants: ensureMerchantInList(snapshot.merchants, tx.merchant, now),
     transactions: nextTransactions,
     accounts: recalculateAccounts(snapshot.accounts, nextTransactions),
   };
@@ -406,11 +475,12 @@ export function createTransfer(
     feeAmount,
     accountId: fromAcc.id,
     toAccountId: toAcc.id,
-    categoryId: null,
+    categoryId: input.categoryId ?? null,
     parentTransactionId: null,
     reimbursableStatus: 'none',
     currency: fromAcc.currency,
     occurredAt: input.occurredAt,
+    merchant: input.merchant?.trim() ?? '',
     note: input.note?.trim() ?? '',
     tagIds: input.tagIds ?? [],
     externalRef: input.externalRef ?? null,
@@ -422,6 +492,7 @@ export function createTransfer(
   return {
     ...snapshot,
     lastUsedAccountId: fromAcc.id,
+    merchants: ensureMerchantInList(snapshot.merchants, tx.merchant, now),
     transactions: nextTransactions,
     accounts: recalculateAccounts(snapshot.accounts, nextTransactions),
   };
@@ -643,6 +714,7 @@ export function updateTransaction(
     toAccountId: nextToAccountId,
     categoryId: input.categoryId !== undefined ? input.categoryId : existing.categoryId,
     occurredAt: input.occurredAt ?? existing.occurredAt,
+    merchant: input.merchant !== undefined ? input.merchant.trim() : existing.merchant ?? '',
     note: input.note !== undefined ? input.note.trim() : existing.note,
     tagIds: input.tagIds !== undefined ? input.tagIds : existing.tagIds,
     reimbursableStatus: nextReimbursableStatus,
@@ -652,6 +724,7 @@ export function updateTransaction(
   const nextTransactions = snapshot.transactions.map((t) => (t.id === updated.id ? updated : t));
   return {
     ...snapshot,
+    merchants: ensureMerchantInList(snapshot.merchants, updated.merchant, now),
     transactions: nextTransactions,
     accounts: recalculateAccounts(snapshot.accounts, nextTransactions),
   };
@@ -783,6 +856,24 @@ export function saveCategory(
   };
 }
 
+export function reorderCategories(
+  snapshot: LedgerSnapshot,
+  orderedIds: string[],
+  now: number = Date.now()
+): LedgerSnapshot {
+  if (orderedIds.length === 0) return snapshot;
+  const orderMap = new Map<string, number>();
+  orderedIds.forEach((id, idx) => orderMap.set(id, idx + 1));
+  return {
+    ...snapshot,
+    categories: snapshot.categories.map((c) => {
+      const nextOrder = orderMap.get(c.id);
+      if (nextOrder === undefined || nextOrder === c.sortOrder) return c;
+      return { ...c, sortOrder: nextOrder, updatedAt: now };
+    }),
+  };
+}
+
 export function archiveOrDeleteCategory(
   snapshot: LedgerSnapshot,
   categoryId: string,
@@ -866,6 +957,60 @@ export function deleteTag(snapshot: LedgerSnapshot, tagId: string): LedgerSnapsh
         ? { ...tx, tagIds: tx.tagIds.filter((id) => id !== tagId) }
         : tx
     ),
+  };
+}
+
+export function saveMerchant(
+  snapshot: LedgerSnapshot,
+  input: { id?: string; name: string },
+  now: number = Date.now()
+): LedgerSnapshot {
+  const name = input.name.trim();
+  if (!name) {
+    throw new Error('请输入商户名称');
+  }
+  const list = snapshot.merchants ?? [];
+  const duplicate = list.find((m) => !m.isArchived && m.name === name && m.id !== input.id);
+  if (duplicate) {
+    throw new Error('该商户名称已存在');
+  }
+
+  if (input.id) {
+    const old = list.find((m) => m.id === input.id);
+    if (!old) throw new Error('未找到该商户');
+    const oldName = old.name;
+    return {
+      ...snapshot,
+      merchants: list.map((m) => (m.id === input.id ? { ...m, name, updatedAt: now } : m)),
+      transactions:
+        oldName !== name
+          ? snapshot.transactions.map((tx) =>
+              tx.merchant === oldName ? { ...tx, merchant: name, updatedAt: now } : tx
+            )
+          : snapshot.transactions,
+    };
+  }
+
+  return {
+    ...snapshot,
+    merchants: [
+      ...list,
+      {
+        id: generateId(),
+        name,
+        isArchived: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+  };
+}
+
+export function deleteMerchant(snapshot: LedgerSnapshot, merchantId: string): LedgerSnapshot {
+  const list = snapshot.merchants ?? [];
+  return {
+    ...snapshot,
+    merchants: list.filter((m) => m.id !== merchantId),
   };
 }
 
@@ -1053,12 +1198,13 @@ export function queryFilteredTransactions(
       if (kw) {
         const catPath = getCategoryDisplayPath(snapshot.categories, tx.categoryId).label.toLowerCase();
         const noteMatch = tx.note.toLowerCase().includes(kw);
+        const merchantMatch = (tx.merchant ?? '').toLowerCase().includes(kw);
         const catMatch = catPath.includes(kw);
         const tagMatch = tx.tagIds.some((tid) => {
           const tag = snapshot.tags.find((t) => t.id === tid);
           return tag?.name.toLowerCase().includes(kw);
         });
-        if (!noteMatch && !catMatch && !tagMatch) {
+        if (!noteMatch && !merchantMatch && !catMatch && !tagMatch) {
           return false;
         }
       }
@@ -1135,11 +1281,16 @@ export function validateAndNormalizeBackup(rawJson: string): LedgerSnapshot {
     accounts: parsed.accounts,
     categories: parsed.categories,
     tags: Array.isArray(parsed.tags) ? parsed.tags : [],
+    merchants: Array.isArray(parsed.merchants) ? parsed.merchants : [],
     transactions: parsed.transactions.map((t: Transaction) => ({
       ...t,
       ledgerId: t.ledgerId || DEFAULT_LEDGER_ID,
+      merchant: t.merchant ?? '',
     })),
     reimbursementItems: Array.isArray(parsed.reimbursementItems) ? parsed.reimbursementItems : [],
+    accountTypes: Array.isArray(parsed.accountTypes) ? parsed.accountTypes : undefined,
+    transferCategoriesSeeded: Boolean(parsed.transferCategoriesSeeded),
+    expenseCategoriesV2Synced: Boolean(parsed.expenseCategoriesV2Synced),
     merchantCategoryMap:
       parsed.merchantCategoryMap && typeof parsed.merchantCategoryMap === 'object'
         ? parsed.merchantCategoryMap

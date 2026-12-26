@@ -10,6 +10,8 @@ export interface CalculatorKeypadProps {
   showSaveAnother?: boolean;
   accentColor?: string;
   submitLabel?: string;
+  /** 传入后左下角显示「收起」按钮，点击收起键盘 */
+  onCollapse?: () => void;
 }
 
 export function appendKeyToExpression(current: string, key: string): string {
@@ -68,6 +70,7 @@ export function CalculatorKeypad({
   showSaveAnother = true,
   accentColor = COLORS.primary,
   submitLabel = '完成',
+  onCollapse,
 }: CalculatorKeypadProps) {
   const evalInfo = evaluateAmountExpression(expression);
   const endsWithOp = /[+-]$/.test(expression);
@@ -122,7 +125,14 @@ export function CalculatorKeypad({
             >
               <Text style={styles.keyText}>0</Text>
             </Pressable>
-            {showSaveAnother ? (
+            {onCollapse ? (
+              <Pressable
+                style={({ pressed }) => [styles.key, styles.secondaryActionKey, pressed && styles.keyPressed]}
+                onPress={onCollapse}
+              >
+                <Text style={styles.secondaryActionText}>收起</Text>
+              </Pressable>
+            ) : showSaveAnother ? (
               <Pressable
                 style={({ pressed }) => [styles.key, styles.secondaryActionKey, pressed && styles.keyPressed]}
                 onPress={() => onSubmit(true)}

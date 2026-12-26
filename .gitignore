@@ -60,3 +60,13 @@ yarn-error.*
 *.tsbuildinfo
 .DS_Store
 Thumbs.db
+
+# 本地文档与 AI 索引
+docs/
+
+# 识图 API 本地评测数据（含隐私截图、API Key 与报告）
+ocr-eval/providers.json
+ocr-eval/cases.json
+ocr-eval/images/
+ocr-eval/report-*.md
+ocr-eval/result.txt

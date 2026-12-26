@@ -1,5 +1,5 @@
 import type { OcrTextLine } from '../../modules/native-ocr';
-import { Account, Category, LedgerSnapshot } from '../types/ledger';
+import { Account, Category, LedgerSnapshot, Merchant } from '../types/ledger';
 import { yuanToCents } from '../utils/money';
 
 export type DetectedReceiptPlatform = 'wechat' | 'alipay' | 'bank' | 'unknown';
@@ -532,12 +532,19 @@ function extractAmountAndDirection(
   };
 }
 
-function parseDateTimeString(text: string, nowTs: number): number | null {
+export function parseDateTimeString(
+  text: string,
+  nowTs: number,
+  options?: { allowTimeOnly?: boolean }
+): number | null {
+  const cleaned = sanitizeOcrText(text);
+  if (!cleaned) return null;
+
   const now = new Date(nowTs);
   // 匹配 2026年12月25日 14:22(:10)? 或 2026-12-25 14:22(:10)? 或 2026/12/25 14:22
   const fullMatch =
     /(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?\s+(\d{1,2})\s*[:：]\s*(\d{1,2})(?:\s*[:：]\s*(\d{1,2}))?/.exec(
-      text
+      cleaned
     );
   if (fullMatch) {
     const y = Number(fullMatch[1]);
@@ -546,34 +553,67 @@ function parseDateTimeString(text: string, nowTs: number): number | null {
     const hh = Number(fullMatch[4]);
     const mm = Number(fullMatch[5]);
     const ss = fullMatch[6] ? Number(fullMatch[6]) : 0;
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31 && hh <= 23 && mm <= 59) {
+    if (
+      y >= 2000 &&
+      y <= now.getFullYear() + 1 &&
+      m >= 1 &&
+      m <= 12 &&
+      d >= 1 &&
+      d <= 31 &&
+      hh <= 23 &&
+      mm <= 59
+    ) {
       return new Date(y, m - 1, d, hh, mm, ss).getTime();
     }
   }
 
   // 匹配无年份：12月25日 14:22 或 12-25 14:22
   const noYearMatch =
-    /(?:^|\D)(\d{1,2})\s*[月\-/]\s*(\d{1,2})\s*日?\s+(\d{1,2})\s*[:：]\s*(\d{1,2})/.exec(text);
+    /(?:^|\D)(\d{1,2})\s*[月\-/]\s*(\d{1,2})\s*日?\s+(\d{1,2})\s*[:：]\s*(\d{1,2})(?:\s*[:：]\s*(\d{1,2}))?/.exec(
+      cleaned
+    );
   if (noYearMatch) {
     const m = Number(noYearMatch[1]);
     const d = Number(noYearMatch[2]);
     const hh = Number(noYearMatch[3]);
     const mm = Number(noYearMatch[4]);
+    const ss = noYearMatch[5] ? Number(noYearMatch[5]) : 0;
     if (m >= 1 && m <= 12 && d >= 1 && d <= 31 && hh <= 23 && mm <= 59) {
-      return new Date(now.getFullYear(), m - 1, d, hh, mm, 0).getTime();
+      let candidate = new Date(now.getFullYear(), m - 1, d, hh, mm, ss).getTime();
+      // 跨年场景（如 1 月初识别去年 12 月底的无年份截图）：若推算时间超过当前 24 小时，则回退一年
+      if (candidate > nowTs + 24 * 60 * 60 * 1000) {
+        candidate = new Date(now.getFullYear() - 1, m - 1, d, hh, mm, ss).getTime();
+      }
+      return candidate;
     }
   }
 
   // 仅日期：2026-12-25 或 2026年12月25日
   const dateOnlyMatch = /(20\d{2})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})\s*日?/.exec(
-    text
+    cleaned
   );
   if (dateOnlyMatch) {
     const y = Number(dateOnlyMatch[1]);
     const m = Number(dateOnlyMatch[2]);
     const d = Number(dateOnlyMatch[3]);
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+    if (y >= 2000 && y <= now.getFullYear() + 1 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
       return new Date(y, m - 1, d, now.getHours(), now.getMinutes(), 0).getTime();
+    }
+  }
+
+  // 仅时分（无年月日，如 "14:22" 或 "今天 14:22:10"）：默认取当天的年月日
+  if (options?.allowTimeOnly) {
+    const timeOnlyMatch =
+      /(?:^|今天|今日|\s)(\d{1,2})\s*[:：]\s*(\d{1,2})(?:\s*[:：]\s*(\d{1,2}))?(?:\s*$)/.exec(
+        cleaned
+      );
+    if (timeOnlyMatch) {
+      const hh = Number(timeOnlyMatch[1]);
+      const mm = Number(timeOnlyMatch[2]);
+      const ss = timeOnlyMatch[3] ? Number(timeOnlyMatch[3]) : 0;
+      if (hh <= 23 && mm <= 59) {
+        return new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, ss).getTime();
+      }
     }
   }
 
@@ -583,7 +623,7 @@ function parseDateTimeString(text: string, nowTs: number): number | null {
 function extractOccurredAt(rows: string[], fullText: string, nowTs: number): number {
   const labeledTime = findValueByLabels(rows, TIME_LABELS);
   if (labeledTime) {
-    const parsed = parseDateTimeString(labeledTime, nowTs);
+    const parsed = parseDateTimeString(labeledTime, nowTs, { allowTimeOnly: true });
     if (parsed !== null) return parsed;
   }
 
@@ -602,15 +642,24 @@ function matchBestAccount(
   accounts: Account[],
   fallbackId: string
 ): string {
-  const active = accounts.filter((a) => !a.isArchived);
+  const visible = accounts.filter((a) => !a.isArchived && !a.isHidden);
+  const active = visible.length > 0 ? visible : accounts.filter((a) => !a.isArchived);
   if (active.length === 0) return fallbackId;
 
   const cleanHint = hintText.trim();
 
-  // 1. 优先直接匹配用户在账本中命名的账户名（如用户建了“招商银行”、“京东白条”）
   if (cleanHint) {
+    // 1. 优先按 4 位卡尾号精确匹配（如 招商银行(6688) / 尾号6688 匹配账户名中的 6688）
+    const tailMatch = /(?:尾号\s*|[(\（])(\d{4})(?:[)\）]|$|\D)/.exec(cleanHint);
+    if (tailMatch) {
+      const tail = tailMatch[1]!;
+      const byTail = active.find((acc) => acc.name.includes(tail));
+      if (byTail) return byTail.id;
+    }
+
+    // 2. 优先直接匹配用户在账本中命名的账户名（如用户建了“招商银行”、“京东白条”）
     for (const acc of active) {
-      if (cleanHint.includes(acc.name)) {
+      if (acc.name.length >= 2 && cleanHint.includes(acc.name)) {
         return acc.id;
       }
     }
@@ -663,7 +712,7 @@ function matchBestAccount(
   return fallbackId;
 }
 
-function resolveCategoryByRules(
+export function resolveCategoryByRules(
   searchText: string,
   merchantKey: string,
   type: 'expense' | 'income',
@@ -673,11 +722,21 @@ function resolveCategoryByRules(
   const activeCats = categories.filter((c) => !c.isArchived && c.type === type && !c.systemKey);
   if (activeCats.length === 0) return null;
 
-  // 1. 优先命中本地自学习记忆（用户之前确认过的 商户 ➔ 分类）
+  // 1. 优先命中本地自学习记忆（精确匹配 ➔ 前缀/包含匹配）
   if (merchantKey) {
-    const rememberedCatId = merchantMemory[merchantKey.toLowerCase()];
-    if (rememberedCatId && activeCats.some((c) => c.id === rememberedCatId)) {
-      return rememberedCatId;
+    const lowerKey = merchantKey.toLowerCase();
+    const exactRemembered = merchantMemory[lowerKey];
+    if (exactRemembered && activeCats.some((c) => c.id === exactRemembered)) {
+      return exactRemembered;
+    }
+    for (const [savedKey, savedCatId] of Object.entries(merchantMemory)) {
+      if (
+        savedKey.length >= 2 &&
+        (lowerKey.includes(savedKey) || savedKey.includes(lowerKey)) &&
+        activeCats.some((c) => c.id === savedCatId)
+      ) {
+        return savedCatId;
+      }
     }
   }
 
@@ -717,13 +776,67 @@ function resolveCategoryByRules(
   return primaries[0]?.id ?? activeCats[0]?.id ?? null;
 }
 
+const PLACEHOLDER_TEXT_REGEX =
+  /^(?:unknown(?:\s+(?:merchant|shop|store|item|goods|platform|source|note))?|null|none|nil|undefined|n\/a|na|nan|empty|unrecognized|unidentified|not\s+(?:available|applicable|found)|未知(?:商户|商家|商品|来源|平台|备注|名称)?|无(?:备注|说明|商户|商品)?|暂无(?:备注|说明|商户|商品)?|没有|空|未识别|无法识别|不详|[-—–_/\\·.,，。、\s]+)$/i;
+
+/**
+ * 过滤模型或账单原文中的无效占位词（如 unknown / 未知 / null / N/A / 无 / /），识别不出来时统一返回空字符串
+ */
+export function sanitizeOcrText(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  const trimmed = String(raw).trim();
+  if (!trimmed || PLACEHOLDER_TEXT_REGEX.test(trimmed)) {
+    return '';
+  }
+  // 处理模型拼接的 "unknown - xxx"、"xxx + unknown"、"unknown / unknown" 等形式
+  if (/\s+[-+/]\s+/.test(trimmed)) {
+    const parts = trimmed
+      .split(/\s+[-+/]\s+/)
+      .map((p) => p.trim())
+      .filter((p) => p && !PLACEHOLDER_TEXT_REGEX.test(p));
+    return parts.join(' - ');
+  }
+  return trimmed;
+}
+
 export function normalizeMerchantKey(merchant: string): string {
-  return merchant
-    .trim()
+  const cleaned = sanitizeOcrText(merchant);
+  if (!cleaned) return '';
+  const normalized = cleaned
     .replace(/^(扫二维码付款-给|二维码收款-|转账-转给|商户_|特约_)/, '')
     .replace(/\([^)]*\)$/, '')
     .trim()
     .slice(0, 32);
+  return sanitizeOcrText(normalized);
+}
+
+/**
+ * 将识别出的商户名与用户在「管理 ➔ 商户」中维护的常用商户列表做归一对齐，
+ * 避免同一商户被拆成多个变体名称（如“瑞幸咖啡科技园店”归一为“瑞幸咖啡”）。
+ */
+export function matchSavedMerchant(
+  rawMerchant: string,
+  savedMerchants?: Merchant[]
+): string {
+  const cleaned = normalizeMerchantKey(rawMerchant);
+  if (!cleaned) return '';
+  const active = (savedMerchants ?? []).filter((m) => !m.isArchived && m.name.trim().length > 0);
+  if (active.length === 0) return cleaned;
+
+  const lowerCleaned = cleaned.toLowerCase();
+  const exact = active.find((m) => m.name.trim().toLowerCase() === lowerCleaned);
+  if (exact) return exact.name.trim();
+
+  // 按名称长度降序，优先命中更具体的常用商户（要求长度 >= 2 防止单字误命中）
+  const sorted = [...active].sort((a, b) => b.name.trim().length - a.name.trim().length);
+  for (const m of sorted) {
+    const name = m.name.trim();
+    const lowerName = name.toLowerCase();
+    if (name.length >= 2 && (lowerCleaned.includes(lowerName) || lowerName.includes(lowerCleaned))) {
+      return name;
+    }
+  }
+  return cleaned;
 }
 
 /**
@@ -768,19 +881,19 @@ export function parseReceiptOcrToDraft(
     }
   }
 
-  const labeledMerchant = findValueByLabels(rows, MERCHANT_LABELS) ?? '';
-  const labeledGoods = findValueByLabels(rows, GOODS_LABELS) ?? '';
-  const alipayBillCat = findValueByLabels(rows, ['账单分类']) ?? '';
+  const labeledMerchant = sanitizeOcrText(findValueByLabels(rows, MERCHANT_LABELS) ?? '');
+  const labeledGoods = sanitizeOcrText(findValueByLabels(rows, GOODS_LABELS) ?? '');
+  const alipayBillCat = sanitizeOcrText(findValueByLabels(rows, ['账单分类']) ?? '');
 
-  const rawMerchant = heroTitle || labeledMerchant;
-  const merchant = normalizeMerchantKey(rawMerchant);
+  const rawMerchant = sanitizeOcrText(heroTitle) || labeledMerchant;
+  const merchant = matchSavedMerchant(rawMerchant, snapshot.merchants);
 
   let noteParts: string[] = [];
   if (merchant) noteParts.push(merchant);
   if (labeledGoods && labeledGoods !== merchant && !merchant.includes(labeledGoods)) {
     noteParts.push(labeledGoods);
   }
-  const note = noteParts.join(' - ').slice(0, 80);
+  const note = sanitizeOcrText(noteParts.join(' - ')).slice(0, 80);
 
   // 匹配主账户与转入账户
   const activeAccounts = snapshot.accounts.filter((a) => !a.isArchived);
@@ -793,8 +906,12 @@ export function parseReceiptOcrToDraft(
   const sourceAccHint = findValueByLabels(rows, ACCOUNT_SOURCE_LABELS) ?? '';
   const targetAccHint = findValueByLabels(rows, ACCOUNT_TARGET_LABELS) ?? '';
 
+  // 收入优先匹配“收款账户/到账账户”，支出/转账优先匹配“支付方式/付款账户”；避免拿整段正文（含商户名）误匹配账户
+  const primaryAccHint =
+    direction === 'income' ? targetAccHint || sourceAccHint : sourceAccHint;
+
   let accountId = matchBestAccount(
-    sourceAccHint || joinedText,
+    primaryAccHint,
     platform,
     snapshot.accounts,
     fallbackAccId
