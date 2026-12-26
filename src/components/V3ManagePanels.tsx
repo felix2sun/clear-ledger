@@ -29,7 +29,7 @@ import {
 } from '../types/ledger';
 import { formatDateInput, formatDateTimePill } from '../utils/date';
 import { centsToPlainInput, formatCents, yuanToCents } from '../utils/money';
-import { AutoFocusTextInput, useKeyboardHeight } from './AutoFocusTextInput';
+import { AutoFocusTextInput, useModalKeyboardPadding } from './AutoFocusTextInput';
 import { ConfirmDialog } from './ConfirmDialog';
 import { DateTimePickerModal } from './DateTimePickerModal';
 
@@ -67,7 +67,7 @@ export function RecurringManagePanel({
   );
 
   const [showModal, setShowModal] = useState(false);
-  const keyboardHeight = useKeyboardHeight(showModal);
+  const kb = useModalKeyboardPadding(showModal);
   const [editingRule, setEditingRule] = useState<RecurringRule | null>(null);
 
   const [name, setName] = useState('');
@@ -287,7 +287,10 @@ export function RecurringManagePanel({
         animationType="slide"
         onRequestClose={() => setShowModal(false)}
       >
-        <View style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}>
+        <View
+          onLayout={kb.onLayout}
+          style={[styles.backdrop, kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom }]}
+        >
           <Pressable style={styles.backdropTouch} onPress={() => setShowModal(false)} />
           <View style={styles.modalSheet}>
             <View style={styles.modalHeader}>

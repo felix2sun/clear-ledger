@@ -16,7 +16,7 @@ import {
   normalizeMerchantKey,
   parseDateTimeString,
   ParsedReceiptDraft,
-  parseReceiptOcrToDraft,
+  parseReceiptOcrToDrafts,
   resolveCategoryByRules,
   sanitizeOcrText,
 } from './receiptParser';
@@ -618,7 +618,7 @@ export async function pickAndRecognizeScreenshots(
             errors: [],
           };
         }
-        const nativeDraft = parseReceiptOcrToDraft(
+        const nativeDrafts = parseReceiptOcrToDrafts(
           {
             fullText: nativeRes.fullText,
             lines: nativeRes.lines,
@@ -626,9 +626,9 @@ export async function pickAndRecognizeScreenshots(
             engine: nativeRes.engine,
           },
           snapshot
-        );
-        if (nativeDraft.amount > 0) {
-          itemDrafts = [nativeDraft];
+        ).filter((d) => d.amount > 0);
+        if (nativeDrafts.length > 0) {
+          itemDrafts = nativeDrafts;
         }
       }
 

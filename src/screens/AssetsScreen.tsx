@@ -9,7 +9,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { AutoFocusTextInput, useKeyboardHeight } from '../components/AutoFocusTextInput';
+import { AutoFocusTextInput, useModalKeyboardPadding } from '../components/AutoFocusTextInput';
 import { ConfirmDialog, ToastBanner } from '../components/ConfirmDialog';
 import { COLORS } from '../constants/theme';
 import { getAccountTypeMeta, getAccountTypes } from '../engine/v3Engine';
@@ -87,7 +87,7 @@ export function AssetsScreen({
 
   const [showHidden, setShowHidden] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
-  const keyboardHeight = useKeyboardHeight(showFormModal || showAdjustModal);
+  const kb = useModalKeyboardPadding(showFormModal || showAdjustModal);
   const [confirmDeleteAcc, setConfirmDeleteAcc] = useState<Account | null>(null);
   const [toastMsg, setToastMsg] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(null);
 
@@ -544,7 +544,8 @@ export function AssetsScreen({
         onRequestClose={() => setShowAdjustModal(false)}
       >
         <Pressable
-          style={[styles.sheetBackdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onLayout={kb.onLayout}
+          style={[styles.sheetBackdrop, kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom }]}
           onPress={() => setShowAdjustModal(false)}
         >
           <Pressable style={styles.formModal} onPress={(e) => e.stopPropagation()}>
@@ -658,7 +659,8 @@ export function AssetsScreen({
         onRequestClose={() => setShowFormModal(false)}
       >
         <Pressable
-          style={[styles.sheetBackdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onLayout={kb.onLayout}
+          style={[styles.sheetBackdrop, kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom }]}
           onPress={() => setShowFormModal(false)}
         >
           <Pressable style={[styles.formModal, { maxHeight: '88%' }]} onPress={(e) => e.stopPropagation()}>

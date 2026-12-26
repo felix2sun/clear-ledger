@@ -9,7 +9,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { AutoFocusTextInput, useKeyboardHeight } from '../components/AutoFocusTextInput';
+import { AutoFocusTextInput, useModalKeyboardPadding } from '../components/AutoFocusTextInput';
 import { ConfirmDialog, ToastBanner } from '../components/ConfirmDialog';
 import { DayTotal, MonthCalendar } from '../components/MonthCalendar';
 import { QuickModal } from '../components/QuickModal';
@@ -173,7 +173,7 @@ export function TransactionsScreen({
   const [refundAccountId, setRefundAccountId] = useState('');
   const [refundDateInput, setRefundDateInput] = useState('');
   const [refundNote, setRefundNote] = useState('');
-  const refundKeyboardHeight = useKeyboardHeight(refundTargetTx !== null);
+  const refundKb = useModalKeyboardPadding(refundTargetTx !== null);
 
   const [toast, setToast] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(
     null
@@ -1017,9 +1017,10 @@ export function TransactionsScreen({
         onRequestClose={() => setRefundTargetTx(null)}
       >
         <Pressable
+          onLayout={refundKb.onLayout}
           style={[
             styles.sheetBackdrop,
-            refundKeyboardHeight > 0 && { paddingBottom: refundKeyboardHeight },
+            refundKb.paddingBottom > 0 && { paddingBottom: refundKb.paddingBottom },
           ]}
           onPress={() => setRefundTargetTx(null)}
         >

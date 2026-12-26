@@ -36,13 +36,33 @@ const NOISE_HEADER_PATTERNS = [
   /^[45]G\b/i,
   /^LTE\b/i,
   /^\d{1,3}%$/,
+  /^\d+(?:\.\d+)?\s*[KM]B\/s$/i,
   /^<(?:返回)?$/,
   /^✕$|^×$/,
-  /^账单详情$/,
-  /^交易详情$/,
+  /^[·•.…>›]+$/,
+  /^账单详情\s*[>›]?$/,
+  /^交易详情\s*[>›]?$/,
+  /^查看详情\s*[>›]?$/,
   /^全部账单$/,
+  /^服务消息$/,
+  /^支付消息$/,
+  /^支付助手$/,
+  /^微信支付$/,
+  /^支付宝$/,
+  /^我的账单$/,
+  /^支付服务$/,
   /^支付成功$/,
   /^交易成功$/,
+  /^付款成功$/,
+  /^自动扣款成功$/,
+  /^扣款成功$/,
+  /^收款成功$/,
+  /^转账成功$/,
+  /^退款成功$/,
+  /^已收钱$/,
+  /^已存入零钱$/,
+  /^交易关闭$/,
+  /^使用.+支付$/,
 ];
 
 const IGNORE_AMOUNT_LINE_KEYWORDS = [
@@ -53,10 +73,16 @@ const IGNORE_AMOUNT_LINE_KEYWORDS = [
   '凭证号',
   '优惠',
   '立减',
-  '红包抵扣',
+  '立减金',
+  '抵扣金额',
+  '红包',
+  '支付奖励',
+  '服务推荐',
   '代金券',
   '折扣',
   '积分',
+  '原价',
+  '订单金额',
   '余额:',
   '可用余额',
   '账单服务',
@@ -169,7 +195,7 @@ const EXPENSE_KEYWORD_RULES: KeywordRule[] = [
   },
   {
     keywords: [
-      '地铁', '公交', '一卡通', '深圳通', '羊城通', '岭南通', '亿通行', 'Metro',
+      '地铁', '公交', '一卡通', '交通卡', '交运行', '深圳通', '羊城通', '岭南通', '亿通行', 'Metro',
       '乘车码', '轨道交通', '巴士',
     ],
     seedId: 'cat_trans_subway',
@@ -316,17 +342,31 @@ export function mergeOcrLinesIntoRows(lines: OcrTextLine[], fallbackText: string
       .filter(Boolean);
   }
 
-  // 过滤明显位于手机最顶部状态栏 (< 4.5% 高度且像时钟/电量) 的干扰项
+  // 过滤明显位于手机最顶部状态栏 (< 4.5% 高度且像时钟/电量/网速) 的干扰项
   const filtered = lines.filter((l) => {
     const t = l.text.trim();
     if (!t) return false;
-    if (l.top < 0.045 && (/^\d{1,2}:\d{2}/.test(t) || /\d+%/.test(t) || /^[45]G/i.test(t))) {
+    if (
+      l.top < 0.045 &&
+      (/^\d{1,2}:\d{2}/.test(t) ||
+        /\d+%/.test(t) ||
+        /^[45]G/i.test(t) ||
+        /[KM]B\/s/i.test(t) ||
+        /^\d{1,3}$/.test(t))
+    ) {
+      return false;
+    }
+    if (/^[·•.…]+$/.test(t)) {
       return false;
     }
     return true;
   });
 
-  const sorted = [...filtered].sort((a, b) => a.top - b.top);
+  const sorted = [...filtered].sort((a, b) => {
+    const hA = a.height > 0 ? a.height : 0.02;
+    const hB = b.height > 0 ? b.height : 0.02;
+    return a.top + hA / 2 - (b.top + hB / 2);
+  });
   const rowGroups: OcrTextLine[][] = [];
 
   for (const item of sorted) {
@@ -335,11 +375,26 @@ export function mergeOcrLinesIntoRows(lines: OcrTextLine[], fallbackText: string
       rowGroups.push([item]);
       continue;
     }
-    const avgTop = lastGroup.reduce((s, x) => s + x.top, 0) / lastGroup.length;
-    const avgHeight = lastGroup.reduce((s, x) => s + (x.height || 0.02), 0) / lastGroup.length;
-    const threshold = Math.max(0.015, avgHeight * 0.65);
+    const itemHeight = item.height > 0 ? item.height : 0.02;
+    const itemCenterY = item.top + itemHeight / 2;
+    const avgHeight =
+      lastGroup.reduce((s, x) => s + (x.height > 0 ? x.height : 0.02), 0) / lastGroup.length;
+    const avgCenterY =
+      lastGroup.reduce((s, x) => s + x.top + (x.height > 0 ? x.height : 0.02) / 2, 0) /
+      lastGroup.length;
 
-    if (Math.abs(item.top - avgTop) <= threshold) {
+    const minH = Math.min(avgHeight, itemHeight);
+    const threshold = Math.max(0.005, minH * 0.65);
+
+    const groupTop = lastGroup.reduce((m, x) => Math.min(m, x.top), 1);
+    const groupBottom = lastGroup.reduce(
+      (m, x) => Math.max(m, x.top + (x.height > 0 ? x.height : 0.02)),
+      0
+    );
+    const overlap = Math.min(groupBottom, item.top + itemHeight) - Math.max(groupTop, item.top);
+    const overlapRatio = minH > 0 ? overlap / minH : 0;
+
+    if (Math.abs(itemCenterY - avgCenterY) <= threshold || overlapRatio >= 0.4) {
       lastGroup.push(item);
     } else {
       rowGroups.push([item]);
@@ -360,13 +415,17 @@ export function mergeOcrLinesIntoRows(lines: OcrTextLine[], fallbackText: string
 
 export function detectPlatform(fullText: string): DetectedReceiptPlatform {
   if (
-    /微信支付|零钱通|已存入零钱|商户单号|转账单号|微信红包|当前状态|全部账单|交易单号\s*4200/.test(
+    /微信支付|零钱通|已存入零钱|商户单号|转账单号|微信红包|当前状态|全部账单|我的账单|支付服务|交易单号\s*4200/.test(
       fullText
     )
   ) {
     return 'wechat';
   }
-  if (/支付宝|花呗|余额宝|支付宝交易号|商家订单号/.test(fullText)) {
+  if (
+    /支付宝|花呗|余额宝|支付宝交易号|商家订单号|支付消息|服务消息|付款方式|支付奖励|立减金|碰支付|因公付/.test(
+      fullText
+    )
+  ) {
     return 'alipay';
   }
   if (/银行|云闪付|尾号|付款账号|收款账号|活期|银联|动账/.test(fullText)) {
@@ -378,6 +437,37 @@ export function detectPlatform(fullText: string): DetectedReceiptPlatform {
   return 'unknown';
 }
 
+const ALL_KNOWN_FIELD_LABELS = [
+  ...EXPLICIT_PAID_AMOUNT_LABELS,
+  ...TIME_LABELS,
+  ...ACCOUNT_SOURCE_LABELS,
+  ...ACCOUNT_TARGET_LABELS,
+  ...MERCHANT_LABELS,
+  ...GOODS_LABELS,
+  '抵扣金额',
+  '支付奖励',
+  '服务推荐',
+  '扣款服务',
+  '账单分类',
+  '当前状态',
+  '手续费',
+  '服务费',
+  '订单金额',
+  '商家订单号',
+  '支付宝交易号',
+  '交易单号',
+  '商户单号',
+  '转账单号',
+];
+
+function startsWithKnownFieldLabel(row: string): boolean {
+  const cleaned = row.trim();
+  return ALL_KNOWN_FIELD_LABELS.some((label) => {
+    const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`^(?:[·•*\\-\\s]*)${escaped}(?:\\s*[:：]|\\s|$)`).test(cleaned);
+  });
+}
+
 /**
  * 提取形如 "支付时间 2026-12-25 14:22:10" 或下一行的值
  */
@@ -386,17 +476,50 @@ function findValueByLabels(rows: string[], labels: string[]): string | null {
     const row = rows[i]!;
     for (const label of labels) {
       const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const inlineMatch = new RegExp(`^${escaped}\\s*[:：]?\\s*(.+)$`).exec(row);
+      const inlineMatch = new RegExp(`^(?:[·•*\\-\\s]*)${escaped}\\s*[:：]?\\s+(.+)$`).exec(row) ||
+        new RegExp(`^(?:[·•*\\-\\s]*)${escaped}\\s*[:：]\\s*(.+)$`).exec(row);
       if (inlineMatch && inlineMatch[1]!.trim()) {
         return inlineMatch[1]!.trim();
       }
-      if (row.replace(/[:：]/g, '').trim() === label && i + 1 < rows.length) {
+      if (row.replace(/^[·•*\-\s]+/, '').replace(/[:：]/g, '').trim() === label && i + 1 < rows.length) {
         const nextRow = rows[i + 1]!.trim();
-        if (nextRow) return nextRow;
+        if (nextRow && !startsWithKnownFieldLabel(nextRow)) return nextRow;
       }
     }
   }
   return null;
+}
+
+/**
+ * 从卡片文本中提取付款方式线索：
+ * 1. 优先匹配显式标签（付款方式 / 支付方式 / 付款账户 等）
+ * 2. 匹配微信卡片常见句式“使用招商银行信用卡(5603)支付”
+ * 3. 兜底匹配非优惠/非营销行中的明确金融账户名称
+ */
+function extractAccountSourceHint(rows: string[]): string {
+  const labeled = findValueByLabels(rows, ACCOUNT_SOURCE_LABELS);
+  if (labeled) return labeled;
+
+  for (const row of rows) {
+    const usingMatch = /使用\s*(.+?)\s*支付/.exec(row);
+    if (usingMatch && usingMatch[1]!.trim()) {
+      return usingMatch[1]!.trim();
+    }
+  }
+
+  for (const row of rows) {
+    if (IGNORE_AMOUNT_LINE_KEYWORDS.some((kw) => row.includes(kw))) continue;
+    if (startsWithKnownFieldLabel(row)) continue;
+    if (
+      /^(?:[\u4e00-\u9fa5]{2,12}(?:信用卡|储蓄卡|借记卡|贷记卡)(?:[(（]\d{4}[)）])?|花呗|余额宝|微信零钱|零钱通|账户余额|京东白条|因公付(?:[(（].+[)）])?)$/.test(
+        row.trim()
+      )
+    ) {
+      return row.trim();
+    }
+  }
+
+  return '';
 }
 
 function normalizeMinusSign(s: string): string {
@@ -452,31 +575,18 @@ function extractAmountAndDirection(
     }
   }
 
-  // 2. 扫描独立大字号主金额行（如 "-28.50"、"+1,500.00"、"¥35.00"）
+  // 2. 扫描独立大字号主金额行（如 "-28.50"、"+1,500.00"、"¥35.00"、ML Kit 误识的 "Y 113.31"）
   let heroAmount = 0;
   let heroSign: '+' | '-' | null = null;
   let heroRowIndex = -1;
 
   for (let i = 0; i < rows.length; i += 1) {
-    const rawRow = rows[i]!;
-    if (IGNORE_AMOUNT_LINE_KEYWORDS.some((kw) => rawRow.includes(kw))) {
-      continue;
-    }
-    const norm = normalizeMinusSign(rawRow).replace(/,/g, '').trim();
-    // 严格匹配独立金额行：带正负号或带 ¥/元，且必须含两位小数或货币符号（避免把年份/卡尾号当成金额）
-    const standaloneMatch =
-      /^([+-])\s*[¥￥]?\s*(\d+(?:\.\d{1,2})?)\s*(?:元)?$/.exec(norm) ||
-      /^([+-])?\s*[¥￥]\s*(\d+(?:\.\d{1,2})?)\s*(?:元)?$/.exec(norm) ||
-      /^([+-])?\s*(\d+\.\d{2})\s*(?:元)?$/.exec(norm);
-
-    if (standaloneMatch) {
-      const c = yuanToCents(standaloneMatch[2]!);
-      if (!Number.isNaN(c) && c > 0 && c < 100_000_000_00) {
-        heroAmount = c;
-        heroSign = (standaloneMatch[1] as '+' | '-' | undefined) ?? null;
-        heroRowIndex = i;
-        break;
-      }
+    const parsedHero = parseStandaloneAmountRow(rows[i]!);
+    if (parsedHero) {
+      heroAmount = parsedHero.amountCents;
+      heroSign = parsedHero.sign;
+      heroRowIndex = i;
+      break;
     }
   }
 
@@ -598,6 +708,75 @@ export function parseDateTimeString(
     const d = Number(dateOnlyMatch[3]);
     if (y >= 2000 && y <= now.getFullYear() + 1 && m >= 1 && m <= 12 && d >= 1 && d <= 31) {
       return new Date(y, m - 1, d, now.getHours(), now.getMinutes(), 0).getTime();
+    }
+  }
+
+  // 相对日期：昨天 21:31 / 前天 09:05 / 今天 14:22
+  const relativeDayMatch =
+    /(今天|今日|昨天|昨日|前天)\s*(\d{1,2})\s*[:：]\s*(\d{1,2})(?:\s*[:：]\s*(\d{1,2}))?/.exec(
+      cleaned
+    );
+  if (relativeDayMatch) {
+    const tag = relativeDayMatch[1]!;
+    const hh = Number(relativeDayMatch[2]);
+    const mm = Number(relativeDayMatch[3]);
+    const ss = relativeDayMatch[4] ? Number(relativeDayMatch[4]) : 0;
+    if (hh <= 23 && mm <= 59) {
+      const offsetDays =
+        tag === '昨天' || tag === '昨日' ? -1 : tag === '前天' ? -2 : 0;
+      return new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + offsetDays,
+        hh,
+        mm,
+        ss
+      ).getTime();
+    }
+  }
+
+  // 星期相对日期：星期四 19:06 / 周四 19:06（基于当前时间往前推最近一个对应星期几）
+  const weekdayMatch =
+    /(?:星期|周)([一二三四五六日天])\s*(\d{1,2})\s*[:：]\s*(\d{1,2})(?:\s*[:：]\s*(\d{1,2}))?/.exec(
+      cleaned
+    );
+  if (weekdayMatch) {
+    const weekdayMap: Record<string, number> = {
+      日: 0,
+      天: 0,
+      一: 1,
+      二: 2,
+      三: 3,
+      四: 4,
+      五: 5,
+      六: 6,
+    };
+    const targetDow = weekdayMap[weekdayMatch[1]!];
+    const hh = Number(weekdayMatch[2]);
+    const mm = Number(weekdayMatch[3]);
+    const ss = weekdayMatch[4] ? Number(weekdayMatch[4]) : 0;
+    if (targetDow !== undefined && hh <= 23 && mm <= 59) {
+      const currentDow = now.getDay();
+      let diff = (currentDow - targetDow + 7) % 7;
+      let candidate = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() - diff,
+        hh,
+        mm,
+        ss
+      ).getTime();
+      if (candidate > nowTs + 60_000) {
+        candidate = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate() - diff - 7,
+          hh,
+          mm,
+          ss
+        ).getTime();
+      }
+      return candidate;
     }
   }
 
@@ -804,6 +983,7 @@ export function normalizeMerchantKey(merchant: string): string {
   if (!cleaned) return '';
   const normalized = cleaned
     .replace(/^(扫二维码付款-给|二维码收款-|转账-转给|商户_|特约_)/, '')
+    .replace(/\s+[·•.…>›]+$/, '')
     .replace(/\([^)]*\)$/, '')
     .trim()
     .slice(0, 32);
@@ -839,42 +1019,184 @@ export function matchSavedMerchant(
   return cleaned;
 }
 
+function parseStandaloneAmountRow(
+  rawRow: string
+): { amountCents: number; sign: '+' | '-' | null } | null {
+  if (IGNORE_AMOUNT_LINE_KEYWORDS.some((kw) => rawRow.includes(kw))) {
+    return null;
+  }
+  const norm = normalizeMinusSign(rawRow)
+    // 仅去除数字间千分位逗号（避免破坏其他文本）
+    .replace(/(?<=\d),(?=\d{3}\b)/g, '')
+    // 容错 ML Kit 在小数点前后插入空格或误识为中文句号（如 "13 . 90" / "10。00"）
+    .replace(/(\d)\s*[.。]\s*(\d{1,2})\b/g, '$1.$2')
+    // 容错状态词或“查看详情”与主金额偶发同行合并
+    .replace(
+      /^(?:付款成功|支付成功|交易成功|自动扣款成功|扣款成功|收款成功|转账成功|退款成功)\s*/,
+      ''
+    )
+    .replace(/\s*(?:查看详情|账单详情)\s*[>›]?$/, '')
+    .trim();
+
+  // 严格匹配独立金额行：
+  // 1) 带正负号（如 -28.50 / +1500.00 / -¥28.50）
+  // 2) 带明确货币符号（¥ / ￥ / Ұ，如 ¥ 113.31 / ￥10）
+  // 3) 兼容 ML Kit 将大字号加粗 ¥ 误识别为 Y / y / V / 羊 / 半 / #（要求后接 2 位小数金额，防止误命中普通字母/汉字）
+  // 4) 纯两位小数金额（如 113.31 / 10.00）
+  const m =
+    /^([+-])\s*[¥￥ҰYyV羊半#]?\s*(\d+(?:\.\d{1,2})?)\s*(?:元)?$/.exec(norm) ||
+    /^([+-])?\s*[¥￥Ұ]\s*(\d+(?:\.\d{1,2})?)\s*(?:元)?$/.exec(norm) ||
+    /^([+-])?\s*[YyV羊半#]\s*(\d+\.\d{2})\s*(?:元)?$/.exec(norm) ||
+    /^([+-])?\s*(\d+\.\d{2})\s*(?:元)?$/.exec(norm);
+
+  if (!m) return null;
+  const c = yuanToCents(m[2]!);
+  if (Number.isNaN(c) || c <= 0 || c >= 100_000_000_00) return null;
+  return {
+    amountCents: c,
+    sign: (m[1] as '+' | '-' | undefined) ?? null,
+  };
+}
+
+function isStandaloneAmountRow(rawRow: string): boolean {
+  return parseStandaloneAmountRow(rawRow) !== null;
+}
+
+function isRelativeOrDateTimeRow(text: string): boolean {
+  const cleaned = text.trim();
+  if (!cleaned) return false;
+  if (
+    /^(?:今天|今日|昨天|昨日|前天|星期[一二三四五六日天]|周[一二三四五六日天])\s*\d{1,2}[:：]\d{2}(?:[:：]\d{2})?$/.test(
+      cleaned
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^(?:20\d{2}[年\-/.])?\d{1,2}[月\-/.]\d{1,2}日?(?:\s+\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)?$/.test(
+      cleaned
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isNonMerchantCandidate(text: string): boolean {
+  const cleaned = text.trim();
+  if (!cleaned) return true;
+  if (NOISE_HEADER_PATTERNS.some((p) => p.test(cleaned))) return true;
+  if (isRelativeOrDateTimeRow(cleaned)) return true;
+  if (isStandaloneAmountRow(cleaned)) return true;
+  if (startsWithKnownFieldLabel(cleaned)) return true;
+  if (
+    /支付成功|交易成功|付款成功|自动扣款成功|扣款成功|收款成功|转账成功|退款成功|已存入|已收钱|当前状态|查看详情|账单详情|服务消息|支付消息/.test(
+      cleaned
+    )
+  ) {
+    return true;
+  }
+  if (/^使用.+支付$/.test(cleaned)) return true;
+  return false;
+}
+
 /**
- * 核心入口：将端侧 OCR 提取出的文字行解析为可直接记账的账单草稿
+ * 识别支付宝「支付消息」/ 微信「支付通知」等多笔卡片列表截图，
+ * 按多个独立主金额行将视觉行列表切分为多张独立交易卡片。
  */
-export function parseReceiptOcrToDraft(
-  input: {
-    fullText: string;
-    lines?: OcrTextLine[];
+function splitRowsIntoCards(rows: string[]): string[][] {
+  const heroIndices: number[] = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    if (isStandaloneAmountRow(rows[i]!)) {
+      // 跳过连续紧邻的金额行（同一笔单据可能同时出现原价与实付）
+      if (heroIndices.length === 0 || i - heroIndices[heroIndices.length - 1]! >= 3) {
+        heroIndices.push(i);
+      }
+    }
+  }
+
+  if (heroIndices.length <= 1) {
+    return [rows];
+  }
+
+  const cardStarts: number[] = [0];
+  for (let j = 1; j < heroIndices.length; j += 1) {
+    const prevHero = heroIndices[j - 1]!;
+    const curHero = heroIndices[j]!;
+    let start = curHero;
+    let foundMerchantLine = false;
+
+    // 从当前主金额行向上回溯，吸收本卡片的状态行、时间行与 1 行商户标题行
+    for (let k = curHero - 1; k > prevHero; k -= 1) {
+      const row = rows[k]!.trim();
+      if (!row) continue;
+
+      // 碰到上一张卡片的尾部详情字段立即停止
+      if (
+        startsWithKnownFieldLabel(row) ||
+        /查看详情|账单详情|支付奖励|服务推荐|立减|红包|去查看/.test(row)
+      ) {
+        break;
+      }
+
+      if (foundMerchantLine) {
+        // 已经吸收到本卡片商户名，再往上属于上一张卡片的残留内容
+        break;
+      }
+
+      start = k;
+      if (!isNonMerchantCandidate(row)) {
+        foundMerchantLine = true;
+      }
+    }
+
+    cardStarts.push(start);
+  }
+
+  const cards: string[][] = [];
+  for (let j = 0; j < cardStarts.length; j += 1) {
+    const begin = cardStarts[j]!;
+    const end = j + 1 < cardStarts.length ? cardStarts[j + 1]! : rows.length;
+    const slice = rows.slice(begin, end);
+    if (slice.length > 0) {
+      cards.push(slice);
+    }
+  }
+
+  return cards.length > 0 ? cards : [rows];
+}
+
+function parseRowsToSingleDraft(
+  rows: string[],
+  rawLines: OcrTextLine[],
+  snapshot: LedgerSnapshot,
+  nowTs: number,
+  options: {
     imageUri?: string;
     engine?: ParsedReceiptDraft['engine'];
-  },
-  snapshot: LedgerSnapshot,
-  nowTs: number = Date.now()
+    fallbackPlatform?: DetectedReceiptPlatform;
+    indexSuffix?: number;
+  }
 ): ParsedReceiptDraft {
-  const rows = mergeOcrLinesIntoRows(input.lines ?? [], input.fullText);
   const joinedText = rows.join('\n');
-  const platform = detectPlatform(joinedText);
+  const localPlatform = detectPlatform(joinedText);
+  const platform =
+    localPlatform !== 'unknown' ? localPlatform : options.fallbackPlatform ?? 'unknown';
 
   const { amountCents, feeCents, direction, heroRowIndex } = extractAmountAndDirection(
     rows,
-    input.lines ?? [],
+    rawLines,
     joinedText
   );
 
   const occurredAt = extractOccurredAt(rows, joinedText, nowTs);
 
-  // 提取商户与商品说明
+  // 提取商户与商品说明（在主金额行上方最多回溯 5 行，跳过“付款成功”“昨天 21:31”“使用xxx支付”等非商户行）
   let heroTitle = '';
   if (heroRowIndex > 0) {
-    for (let k = heroRowIndex - 1; k >= Math.max(0, heroRowIndex - 3); k -= 1) {
+    for (let k = heroRowIndex - 1; k >= Math.max(0, heroRowIndex - 5); k -= 1) {
       const candidate = rows[k]!.trim();
-      if (
-        candidate &&
-        candidate.length <= 36 &&
-        !NOISE_HEADER_PATTERNS.some((p) => p.test(candidate)) &&
-        !/支付成功|交易成功|已存入|当前状态/.test(candidate)
-      ) {
+      if (candidate && candidate.length <= 36 && !isNonMerchantCandidate(candidate)) {
         heroTitle = candidate;
         break;
       }
@@ -888,7 +1210,7 @@ export function parseReceiptOcrToDraft(
   const rawMerchant = sanitizeOcrText(heroTitle) || labeledMerchant;
   const merchant = matchSavedMerchant(rawMerchant, snapshot.merchants);
 
-  let noteParts: string[] = [];
+  const noteParts: string[] = [];
   if (merchant) noteParts.push(merchant);
   if (labeledGoods && labeledGoods !== merchant && !merchant.includes(labeledGoods)) {
     noteParts.push(labeledGoods);
@@ -903,7 +1225,7 @@ export function parseReceiptOcrToDraft(
       ? snapshot.lastUsedAccountId
       : activeAccounts[0]?.id) ?? '';
 
-  const sourceAccHint = findValueByLabels(rows, ACCOUNT_SOURCE_LABELS) ?? '';
+  const sourceAccHint = extractAccountSourceHint(rows);
   const targetAccHint = findValueByLabels(rows, ACCOUNT_TARGET_LABELS) ?? '';
 
   // 收入优先匹配“收款账户/到账账户”，支出/转账优先匹配“支付方式/付款账户”；避免拿整段正文（含商户名）误匹配账户
@@ -972,11 +1294,12 @@ export function parseReceiptOcrToDraft(
         ? 'medium'
         : 'low';
 
+  const suffix = options.indexSuffix !== undefined ? `_${options.indexSuffix}` : '';
   return {
-    id: `ocr_${nowTs}_${Math.random().toString(36).slice(2, 8)}`,
-    imageUri: input.imageUri,
+    id: `ocr_${nowTs}${suffix}_${Math.random().toString(36).slice(2, 8)}`,
+    imageUri: options.imageUri,
     platform,
-    engine: input.engine ?? 'text_rule',
+    engine: options.engine ?? 'text_rule',
     type: direction,
     amount: amountCents,
     feeAmount: direction === 'transfer' ? feeCents : 0,
@@ -987,6 +1310,60 @@ export function parseReceiptOcrToDraft(
     merchant,
     note,
     confidence,
-    rawText: input.fullText,
+    rawText: joinedText,
   };
+}
+
+/**
+ * 多笔入口：将端侧 OCR 提取出的文字行解析为 1 条或多条账单草稿（自动兼容支付宝「支付消息」等多卡片列表截图）
+ */
+export function parseReceiptOcrToDrafts(
+  input: {
+    fullText: string;
+    lines?: OcrTextLine[];
+    imageUri?: string;
+    engine?: ParsedReceiptDraft['engine'];
+  },
+  snapshot: LedgerSnapshot,
+  nowTs: number = Date.now()
+): ParsedReceiptDraft[] {
+  const rows = mergeOcrLinesIntoRows(input.lines ?? [], input.fullText);
+  const fullJoined = rows.join('\n');
+  const overallPlatform = detectPlatform(fullJoined);
+  const cards = splitRowsIntoCards(rows);
+
+  if (cards.length === 1) {
+    const single = parseRowsToSingleDraft(cards[0]!, input.lines ?? [], snapshot, nowTs, {
+      imageUri: input.imageUri,
+      engine: input.engine,
+      fallbackPlatform: overallPlatform,
+    });
+    return [{ ...single, rawText: input.fullText || single.rawText }];
+  }
+
+  return cards.map((cardRows, idx) =>
+    parseRowsToSingleDraft(cardRows, [], snapshot, nowTs, {
+      imageUri: input.imageUri,
+      engine: input.engine,
+      fallbackPlatform: overallPlatform,
+      indexSuffix: idx,
+    })
+  );
+}
+
+/**
+ * 核心单笔入口：将端侧 OCR 提取出的文字行解析为单条账单草稿（向后兼容）
+ */
+export function parseReceiptOcrToDraft(
+  input: {
+    fullText: string;
+    lines?: OcrTextLine[];
+    imageUri?: string;
+    engine?: ParsedReceiptDraft['engine'];
+  },
+  snapshot: LedgerSnapshot,
+  nowTs: number = Date.now()
+): ParsedReceiptDraft {
+  const drafts = parseReceiptOcrToDrafts(input, snapshot, nowTs);
+  return drafts[0]!;
 }

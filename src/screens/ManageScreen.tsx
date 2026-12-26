@@ -11,7 +11,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { AutoFocusTextInput, useKeyboardHeight } from '../components/AutoFocusTextInput';
+import { AutoFocusTextInput, useModalKeyboardPadding } from '../components/AutoFocusTextInput';
 import { ConfirmDialog, ToastBanner } from '../components/ConfirmDialog';
 import { CsvImportExportCard, RecurringManagePanel } from '../components/V3ManagePanels';
 import {
@@ -144,7 +144,7 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
     showTagModal ||
     showMerchantModal ||
     showBackupModal !== null;
-  const keyboardHeight = useKeyboardHeight(anyModalOpen);
+  const kb = useModalKeyboardPadding(anyModalOpen);
 
   // 删除确认
   const [confirmDeleteCat, setConfirmDeleteCat] = useState<Category | null>(null);
@@ -154,6 +154,28 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
   const [toast, setToast] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(
     null
   );
+
+  // 一级分类折叠/展开状态与已展开缓存（默认全部折叠，展开一次后缓存在页面内）
+  const [expandedCatIds, setExpandedCatIds] = useState<Record<string, boolean>>({});
+  const [loadedCatIds, setLoadedCatIds] = useState<Record<string, boolean>>({});
+  const [expandedAccGroups, setExpandedAccGroups] = useState<Record<AccountKind, boolean>>({
+    asset: false,
+    liability: false,
+  });
+  const [loadedAccGroups, setLoadedAccGroups] = useState<Record<AccountKind, boolean>>({
+    asset: false,
+    liability: false,
+  });
+
+  const togglePrimaryExpand = (parentId: string) => {
+    setLoadedCatIds((prev) => (prev[parentId] ? prev : { ...prev, [parentId]: true }));
+    setExpandedCatIds((prev) => ({ ...prev, [parentId]: !prev[parentId] }));
+  };
+
+  const toggleAccGroupExpand = (kind: AccountKind) => {
+    setLoadedAccGroups((prev) => (prev[kind] ? prev : { ...prev, [kind]: true }));
+    setExpandedAccGroups((prev) => ({ ...prev, [kind]: !prev[kind] }));
+  };
 
   // 长按拖动排序状态（支持一级大类纵向拖动 & 二级子类网格拖动）
   type DragState =
@@ -184,6 +206,25 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
       .filter((c) => !c.isArchived && c.type === catType && c.parentId === null)
       .sort((a, b) => a.sortOrder - b.sortOrder);
   }, [snapshot.categories, catType]);
+
+  // 仅对已展开过的一级分类按 parentId 懒建二级分类索引（未展开前完全不遍历二级分类）
+  const childrenByParentId = useMemo(() => {
+    const map = new Map<string, Category[]>();
+    if (Object.keys(loadedCatIds).length === 0) return map;
+    for (const c of snapshot.categories) {
+      if (c.isArchived || !c.parentId || !loadedCatIds[c.parentId]) continue;
+      let list = map.get(c.parentId);
+      if (!list) {
+        list = [];
+        map.set(c.parentId, list);
+      }
+      list.push(c);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.sortOrder - b.sortOrder);
+    }
+    return map;
+  }, [snapshot.categories, loadedCatIds]);
 
   const startPrimaryDrag = (catId: string) => {
     const order = primaryCategories.map((c) => c.id);
@@ -380,6 +421,11 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
               ? COLORS.transfer
               : COLORS.expense),
       });
+      if (!editingCat && parentCatForNew) {
+        const pid = parentCatForNew.id;
+        setLoadedCatIds((prev) => (prev[pid] ? prev : { ...prev, [pid]: true }));
+        setExpandedCatIds((prev) => (prev[pid] ? prev : { ...prev, [pid]: true }));
+      }
       setShowCatModal(false);
       showToast('分类已保存', 'success');
     } catch (err: any) {
@@ -540,8 +586,8 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
               {dragState
                 ? '↕ 正在拖动排序，松手自动保存'
                 : catType === 'account'
-                  ? '用于资产页新增/编辑账户时选择账户类型'
-                  : '点击分类可改名或删除 · 长按可拖动排序'}
+                  ? '点击分组展开账户类型 · 可新增或编辑'
+                  : '点击一级分类展开子分类 · 长按可拖动排序'}
             </Text>
             <Pressable
               style={styles.addPrimaryBtn}
@@ -579,61 +625,84 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
                       items: liabilityAccountTypes,
                     },
                   ] as const
-                ).map((group) => (
-                  <View key={group.kind} style={styles.catCard}>
-                    <View style={styles.catCardHeader}>
-                      <Text style={styles.catParentName}>{group.title}</Text>
-                      <Pressable onPress={() => openCreateAccType(group.kind)}>
-                        <Text style={styles.linkAction}>+ 新增</Text>
-                      </Pressable>
-                    </View>
-                    {group.items.length === 0 ? (
-                      <Text style={styles.noSubHint}>暂无类型</Text>
-                    ) : (
-                      group.items.map((t) => {
-                        const usedCount = snapshot.accounts.filter(
-                          (a) => !a.isArchived && a.subType === t.id
-                        ).length;
-                        return (
-                          <View key={t.id} style={styles.tagManageRow}>
-                            <View style={styles.tagLeft}>
-                              <Text style={styles.catParentIcon}>{t.icon}</Text>
-                              <Text style={styles.tagManageName}>{t.name}</Text>
-                              {t.isSystem && (
-                                <View style={styles.sysBadge}>
-                                  <Text style={styles.sysBadgeText}>内置</Text>
+                ).map((group) => {
+                  const isExpanded = Boolean(expandedAccGroups[group.kind]);
+                  const isLoaded = Boolean(loadedAccGroups[group.kind]);
+                  return (
+                    <View key={group.kind} style={styles.catCard}>
+                      <View
+                        style={[
+                          styles.catCardHeader,
+                          !isExpanded && styles.catCardHeaderCollapsed,
+                        ]}
+                      >
+                        <Pressable
+                          style={({ pressed }) => [
+                            styles.catTitleWrap,
+                            { flex: 1 },
+                            pressed && { opacity: 0.7 },
+                          ]}
+                          onPress={() => toggleAccGroupExpand(group.kind)}
+                        >
+                          <Text style={styles.expandChevron}>{isExpanded ? '▾' : '▸'}</Text>
+                          <Text style={styles.catParentName}>{group.title}</Text>
+                        </Pressable>
+                        <Pressable hitSlop={6} onPress={() => openCreateAccType(group.kind)}>
+                          <Text style={styles.linkAction}>+ 新增</Text>
+                        </Pressable>
+                      </View>
+                      {isLoaded && (
+                        <View style={!isExpanded ? styles.collapsedBodyHidden : undefined}>
+                          {group.items.length === 0 ? (
+                            <Text style={styles.noSubHint}>暂无类型</Text>
+                          ) : (
+                            group.items.map((t) => {
+                              const usedCount = snapshot.accounts.filter(
+                                (a) => !a.isArchived && a.subType === t.id
+                              ).length;
+                              return (
+                                <View key={t.id} style={styles.tagManageRow}>
+                                  <View style={styles.tagLeft}>
+                                    <Text style={styles.catParentIcon}>{t.icon}</Text>
+                                    <Text style={styles.tagManageName}>{t.name}</Text>
+                                    {t.isSystem && (
+                                      <View style={styles.sysBadge}>
+                                        <Text style={styles.sysBadgeText}>内置</Text>
+                                      </View>
+                                    )}
+                                    {usedCount > 0 && (
+                                      <Text style={styles.accTypeUsageText}>{usedCount} 个账户</Text>
+                                    )}
+                                  </View>
+                                  <View style={styles.catHeaderActions}>
+                                    <Pressable onPress={() => openEditAccType(t)}>
+                                      <Text style={styles.linkActionMuted}>编辑</Text>
+                                    </Pressable>
+                                    {!t.isSystem && (
+                                      <Pressable onPress={() => setConfirmDeleteAccType(t)}>
+                                        <Text
+                                          style={[styles.linkActionMuted, { color: COLORS.danger }]}
+                                        >
+                                          删除
+                                        </Text>
+                                      </Pressable>
+                                    )}
+                                  </View>
                                 </View>
-                              )}
-                              {usedCount > 0 && (
-                                <Text style={styles.accTypeUsageText}>{usedCount} 个账户</Text>
-                              )}
-                            </View>
-                            <View style={styles.catHeaderActions}>
-                              <Pressable onPress={() => openEditAccType(t)}>
-                                <Text style={styles.linkActionMuted}>编辑</Text>
-                              </Pressable>
-                              {!t.isSystem && (
-                                <Pressable onPress={() => setConfirmDeleteAccType(t)}>
-                                  <Text
-                                    style={[styles.linkActionMuted, { color: COLORS.danger }]}
-                                  >
-                                    删除
-                                  </Text>
-                                </Pressable>
-                              )}
-                            </View>
-                          </View>
-                        );
-                      })
-                    )}
-                  </View>
-                ))}
+                              );
+                            })
+                          )}
+                        </View>
+                      )}
+                    </View>
+                  );
+                })}
               </>
             ) : (
               displayedPrimaryCategories.map((parent) => {
-                const rawChildren = snapshot.categories
-                  .filter((c) => !c.isArchived && c.parentId === parent.id)
-                  .sort((a, b) => a.sortOrder - b.sortOrder);
+                const rawChildren = childrenByParentId.get(parent.id) ?? [];
+                const isExpanded = Boolean(expandedCatIds[parent.id]);
+                const isLoaded = Boolean(loadedCatIds[parent.id]);
                 const children =
                   dragState?.kind === 'secondary' && dragState.parentId === parent.id
                     ? dragState.order
@@ -652,7 +721,12 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
                       primaryLayoutsRef.current[parent.id] = { y, height };
                     }}
                   >
-                    <View style={styles.catCardHeader}>
+                    <View
+                      style={[
+                        styles.catCardHeader,
+                        !isExpanded && styles.catCardHeaderCollapsed,
+                      ]}
+                    >
                       <Pressable
                         style={({ pressed }) => [
                           styles.catTitleWrap,
@@ -666,9 +740,10 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
                             pageY: e.nativeEvent.pageY,
                           };
                         }}
-                        onPress={() => openEditCat(parent)}
+                        onPress={() => togglePrimaryExpand(parent.id)}
                         onLongPress={() => startPrimaryDrag(parent.id)}
                       >
+                        <Text style={styles.expandChevron}>{isExpanded ? '▾' : '▸'}</Text>
                         <Text style={styles.catParentIcon}>{parent.icon}</Text>
                         <Text style={styles.catParentName}>{parent.name}</Text>
                         {parent.isSystem && (
@@ -679,59 +754,69 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
                       </Pressable>
 
                       <View style={styles.catHeaderActions}>
-                        <Pressable onPress={() => openCreateSubCat(parent)}>
+                        <Pressable hitSlop={6} onPress={() => openEditCat(parent)}>
+                          <Text style={styles.linkActionMuted}>编辑</Text>
+                        </Pressable>
+                        <Pressable hitSlop={6} onPress={() => openCreateSubCat(parent)}>
                           <Text style={styles.linkAction}>+ 子分类</Text>
                         </Pressable>
                       </View>
                     </View>
 
-                    <View style={styles.subCatsWrap}>
-                      {children.length === 0 ? (
-                        <Text style={styles.noSubHint}>暂无二级分类，点击右上角“+ 子分类”添加</Text>
-                      ) : (
-                        children.map((sub) => {
-                          const isDraggingSub =
-                            dragState?.kind === 'secondary' && dragState.draggingId === sub.id;
-                          return (
-                            <Pressable
-                              key={sub.id}
-                              style={[styles.subCatPill, isDraggingSub && styles.subCatPillDragging]}
-                              delayLongPress={240}
-                              onLayout={(e) => {
-                                const { x, y, width, height } = e.nativeEvent.layout;
-                                if (!subLayoutsRef.current[parent.id]) {
-                                  subLayoutsRef.current[parent.id] = {};
+                    {isLoaded && (
+                      <View
+                        style={[
+                          styles.subCatsWrap,
+                          !isExpanded && styles.collapsedBodyHidden,
+                        ]}
+                      >
+                        {children.length === 0 ? (
+                          <Text style={styles.noSubHint}>暂无二级分类，点击右上角“+ 子分类”添加</Text>
+                        ) : (
+                          children.map((sub) => {
+                            const isDraggingSub =
+                              dragState?.kind === 'secondary' && dragState.draggingId === sub.id;
+                            return (
+                              <Pressable
+                                key={sub.id}
+                                style={[styles.subCatPill, isDraggingSub && styles.subCatPillDragging]}
+                                delayLongPress={240}
+                                onLayout={(e) => {
+                                  const { x, y, width, height } = e.nativeEvent.layout;
+                                  if (!subLayoutsRef.current[parent.id]) {
+                                    subLayoutsRef.current[parent.id] = {};
+                                  }
+                                  subLayoutsRef.current[parent.id]![sub.id] = { x, y, width, height };
+                                }}
+                                onPressIn={(e) => {
+                                  lastTouchRef.current = {
+                                    pageX: e.nativeEvent.pageX,
+                                    pageY: e.nativeEvent.pageY,
+                                  };
+                                }}
+                                onPress={() => openEditCat(sub)}
+                                onLongPress={() =>
+                                  startSecondaryDrag(
+                                    parent.id,
+                                    sub.id,
+                                    rawChildren.map((c) => c.id)
+                                  )
                                 }
-                                subLayoutsRef.current[parent.id]![sub.id] = { x, y, width, height };
-                              }}
-                              onPressIn={(e) => {
-                                lastTouchRef.current = {
-                                  pageX: e.nativeEvent.pageX,
-                                  pageY: e.nativeEvent.pageY,
-                                };
-                              }}
-                              onPress={() => openEditCat(sub)}
-                              onLongPress={() =>
-                                startSecondaryDrag(
-                                  parent.id,
-                                  sub.id,
-                                  rawChildren.map((c) => c.id)
-                                )
-                              }
-                            >
-                              <Text
-                                style={[
-                                  styles.subCatPillText,
-                                  isDraggingSub && { color: COLORS.accent, fontWeight: '700' },
-                                ]}
                               >
-                                {sub.name}
-                              </Text>
-                            </Pressable>
-                          );
-                        })
-                      )}
-                    </View>
+                                <Text
+                                  style={[
+                                    styles.subCatPillText,
+                                    isDraggingSub && { color: COLORS.accent, fontWeight: '700' },
+                                  ]}
+                                >
+                                  {sub.name}
+                                </Text>
+                              </Pressable>
+                            );
+                          })
+                        )}
+                      </View>
+                    )}
                   </View>
                 );
               })
@@ -1268,7 +1353,8 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
         onRequestClose={() => setShowCatModal(false)}
       >
         <Pressable
-          style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onLayout={kb.onLayout}
+          style={[styles.backdrop, kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom }]}
           onPress={() => setShowCatModal(false)}
         >
           <Pressable style={styles.modalCard} onPress={(e) => e.stopPropagation()}>
@@ -1351,7 +1437,8 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
         onRequestClose={() => setShowAccTypeModal(false)}
       >
         <Pressable
-          style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onLayout={kb.onLayout}
+          style={[styles.backdrop, kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom }]}
           onPress={() => setShowAccTypeModal(false)}
         >
           <Pressable style={styles.modalCard} onPress={(e) => e.stopPropagation()}>
@@ -1444,7 +1531,8 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
         onRequestClose={() => setShowTagModal(false)}
       >
         <Pressable
-          style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onLayout={kb.onLayout}
+          style={[styles.backdrop, kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom }]}
           onPress={() => setShowTagModal(false)}
         >
           <Pressable style={styles.modalCard} onPress={(e) => e.stopPropagation()}>
@@ -1501,7 +1589,8 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
         onRequestClose={() => setShowMerchantModal(false)}
       >
         <Pressable
-          style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onLayout={kb.onLayout}
+          style={[styles.backdrop, kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom }]}
           onPress={() => setShowMerchantModal(false)}
         >
           <Pressable style={styles.modalCard} onPress={(e) => e.stopPropagation()}>
@@ -1543,7 +1632,8 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
         onRequestClose={() => setShowBackupModal(null)}
       >
         <Pressable
-          style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}
+          onLayout={kb.onLayout}
+          style={[styles.backdrop, kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom }]}
           onPress={() => setShowBackupModal(null)}
         >
           <Pressable style={styles.modalCard} onPress={(e) => e.stopPropagation()}>
@@ -1825,6 +1915,19 @@ const styles = StyleSheet.create({
     paddingBottom: 6,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.divider,
+  },
+  catCardHeaderCollapsed: {
+    paddingBottom: 0,
+    borderBottomWidth: 0,
+  },
+  collapsedBodyHidden: {
+    display: 'none',
+  },
+  expandChevron: {
+    fontSize: 13,
+    color: COLORS.textMuted,
+    width: 14,
+    textAlign: 'center',
   },
   catTitleWrap: {
     flexDirection: 'row',

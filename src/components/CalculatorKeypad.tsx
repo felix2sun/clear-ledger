@@ -1,5 +1,6 @@
 import React from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS } from '../constants/theme';
 import { evaluateAmountExpression } from '../utils/money';
 
@@ -72,8 +73,11 @@ export function CalculatorKeypad({
   submitLabel = '完成',
   onCollapse,
 }: CalculatorKeypadProps) {
+  const insets = useSafeAreaInsets();
   const evalInfo = evaluateAmountExpression(expression);
   const endsWithOp = /[+-]$/.test(expression);
+  const bottomPadding =
+    Platform.OS === 'web' ? 10 : Math.max(insets.bottom, 16) + 10;
 
   const handlePress = (key: string) => {
     onChangeExpression(appendKeyToExpression(expression, key));
@@ -91,7 +95,7 @@ export function CalculatorKeypad({
   const showEqualsOnPrimary = evalInfo.hasOperator && !endsWithOp;
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, { paddingBottom: bottomPadding }]}>
       <View style={styles.grid}>
         {/* 左 3 列：数字与小数点 */}
         <View style={styles.numCols}>

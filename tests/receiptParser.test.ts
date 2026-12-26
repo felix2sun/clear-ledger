@@ -4,6 +4,7 @@ import { createInitialSnapshot } from '../src/engine/ledgerEngine';
 import {
   matchSavedMerchant,
   parseReceiptOcrToDraft,
+  parseReceiptOcrToDrafts,
   sanitizeOcrText,
 } from '../src/ocr/receiptParser';
 
@@ -284,4 +285,175 @@ test('多张银行卡按 4 位尾号精确匹配，且商户自动向常用商�
 
   assert.equal(draft.accountId, 'acc_cmb_6688');
   assert.equal(draft.merchant, '瑞幸咖啡');
+});
+
+test('支付宝支付消息长截图（zfb.jpg 真实 3 笔卡片坐标）：自动切分 3 笔、跳过“付款成功/自动扣款成功”、准确识别商户/付款方式/相对时间', () => {
+  const snap = createInitialSnapshot();
+  // 2026-12-26（星期六）16:00
+  const nowTs = new Date(2026, 11, 26, 16, 0, 0).getTime();
+
+  const drafts = parseReceiptOcrToDrafts(
+    {
+      engine: 'google_mlkit_zh',
+      fullText: '',
+      lines: [
+        // 顶部状态栏（应被过滤）
+        { text: '11:46', confidence: 0.99, top: 0.02, left: 0.06, width: 0.1, height: 0.013 },
+        { text: '937 KB/s', confidence: 0.95, top: 0.02, left: 0.61, width: 0.06, height: 0.013 },
+        { text: '67', confidence: 0.98, top: 0.02, left: 0.88, width: 0.04, height: 0.013 },
+        // 顶部 Tab
+        { text: '服务消息', confidence: 0.99, top: 0.065, left: 0.29, width: 0.17, height: 0.018 },
+        { text: '支付消息', confidence: 0.99, top: 0.065, left: 0.54, width: 0.17, height: 0.018 },
+
+        // 卡片 1：ByteVirt LLC / ¥ 113.31 / 招商银行信用卡(5603) / 昨天 21:31
+        { text: 'ByteVirt LLC', confidence: 0.99, top: 0.118, left: 0.16, width: 0.23, height: 0.016 },
+        { text: '..', confidence: 0.9, top: 0.12, left: 0.89, width: 0.03, height: 0.008 },
+        { text: '昨天 21:31', confidence: 0.98, top: 0.141, left: 0.16, width: 0.14, height: 0.012 },
+        { text: '付款成功', confidence: 0.99, top: 0.175, left: 0.42, width: 0.16, height: 0.015 },
+        { text: '¥ 113.31', confidence: 0.99, top: 0.20, left: 0.36, width: 0.28, height: 0.028 },
+        { text: '查看详情 >', confidence: 0.98, top: 0.237, left: 0.43, width: 0.15, height: 0.013 },
+        { text: '付款方式', confidence: 0.99, top: 0.273, left: 0.06, width: 0.14, height: 0.014 },
+        { text: '招商银行信用卡(5603)', confidence: 0.99, top: 0.272, left: 0.23, width: 0.35, height: 0.015 },
+        { text: '抵扣金额', confidence: 0.99, top: 0.30, left: 0.06, width: 0.14, height: 0.014 },
+        { text: '招商银行立减金 0.10', confidence: 0.99, top: 0.299, left: 0.23, width: 0.33, height: 0.015 },
+        { text: '支付奖励', confidence: 0.99, top: 0.353, left: 0.06, width: 0.15, height: 0.015 },
+        { text: '1.02元无门槛信用卡支付红包 >', confidence: 0.98, top: 0.353, left: 0.48, width: 0.44, height: 0.015 },
+
+        // 卡片 2：健力源餐饮运营 / ¥ 13.90 / 因公付(海尔团膳体验云) / 昨天 11:50
+        { text: '健力源餐饮运营', confidence: 0.99, top: 0.42, left: 0.16, width: 0.27, height: 0.016 },
+        { text: '昨天 11:50', confidence: 0.98, top: 0.444, left: 0.16, width: 0.14, height: 0.012 },
+        { text: '付款成功', confidence: 0.99, top: 0.478, left: 0.42, width: 0.16, height: 0.015 },
+        { text: '¥ 13.90', confidence: 0.99, top: 0.503, left: 0.38, width: 0.24, height: 0.028 },
+        { text: '查看详情 >', confidence: 0.98, top: 0.54, left: 0.43, width: 0.15, height: 0.013 },
+        { text: '付款方式', confidence: 0.99, top: 0.575, left: 0.06, width: 0.14, height: 0.014 },
+        { text: '因公付(海尔团膳体验云)', confidence: 0.99, top: 0.574, left: 0.23, width: 0.38, height: 0.015 },
+        { text: '服务推荐', confidence: 0.99, top: 0.606, left: 0.06, width: 0.14, height: 0.014 },
+        { text: '下一笔碰支付可减1.21元', confidence: 0.98, top: 0.606, left: 0.27, width: 0.36, height: 0.015 },
+        { text: '支付奖励', confidence: 0.99, top: 0.663, left: 0.06, width: 0.15, height: 0.015 },
+        { text: '领2积分，解锁璀璨之夜皮肤 >', confidence: 0.98, top: 0.663, left: 0.48, width: 0.44, height: 0.015 },
+
+        // 卡片 3：雪球交通卡 / ¥ 10.00 / 花呗 / 星期四 19:06
+        { text: '雪球交通卡', confidence: 0.99, top: 0.733, left: 0.16, width: 0.2, height: 0.016 },
+        { text: '星期四 19:06', confidence: 0.98, top: 0.757, left: 0.16, width: 0.17, height: 0.012 },
+        { text: '自动扣款成功', confidence: 0.99, top: 0.793, left: 0.39, width: 0.22, height: 0.016 },
+        { text: '¥ 10.00', confidence: 0.99, top: 0.822, left: 0.38, width: 0.24, height: 0.028 },
+        { text: '查看详情 >', confidence: 0.98, top: 0.858, left: 0.43, width: 0.15, height: 0.013 },
+        { text: '扣款服务', confidence: 0.99, top: 0.895, left: 0.06, width: 0.14, height: 0.014 },
+        { text: '上海雪球数智科技有限公司免密支付', confidence: 0.99, top: 0.894, left: 0.23, width: 0.55, height: 0.015 },
+        { text: '付款方式', confidence: 0.99, top: 0.924, left: 0.06, width: 0.14, height: 0.014 },
+        { text: '花呗', confidence: 0.99, top: 0.924, left: 0.23, width: 0.08, height: 0.014 },
+        { text: '交易对象', confidence: 0.99, top: 0.953, left: 0.06, width: 0.14, height: 0.014 },
+        { text: '上海雪球数智科技有限公司', confidence: 0.99, top: 0.953, left: 0.23, width: 0.42, height: 0.015 },
+      ],
+    },
+    snap,
+    nowTs
+  );
+
+  assert.equal(drafts.length, 3);
+
+  // 卡片 1
+  assert.equal(drafts[0]!.platform, 'alipay');
+  assert.equal(drafts[0]!.amount, 11331);
+  assert.equal(drafts[0]!.merchant, 'ByteVirt LLC');
+  assert.equal(drafts[0]!.note, 'ByteVirt LLC');
+  assert.equal(drafts[0]!.accountId, 'acc_credit_card');
+  assert.equal(new Date(drafts[0]!.occurredAt).getDate(), 25);
+  assert.equal(new Date(drafts[0]!.occurredAt).getHours(), 21);
+  assert.equal(new Date(drafts[0]!.occurredAt).getMinutes(), 31);
+
+  // 卡片 2
+  assert.equal(drafts[1]!.platform, 'alipay');
+  assert.equal(drafts[1]!.amount, 1390);
+  assert.equal(drafts[1]!.merchant, '健力源餐饮运营');
+  assert.equal(drafts[1]!.categoryId, 'cat_food_meals');
+  assert.equal(drafts[1]!.accountId, 'acc_alipay');
+  assert.equal(new Date(drafts[1]!.occurredAt).getDate(), 25);
+  assert.equal(new Date(drafts[1]!.occurredAt).getHours(), 11);
+  assert.equal(new Date(drafts[1]!.occurredAt).getMinutes(), 50);
+
+  // 卡片 3
+  assert.equal(drafts[2]!.platform, 'alipay');
+  assert.equal(drafts[2]!.amount, 1000);
+  assert.equal(drafts[2]!.merchant, '雪球交通卡');
+  assert.equal(drafts[2]!.accountId, 'acc_huabei');
+  assert.equal(drafts[2]!.categoryId, 'cat_trans_subway');
+  assert.equal(new Date(drafts[2]!.occurredAt).getDate(), 24); // 2026-12-26 是周六，星期四是 24 号
+  assert.equal(new Date(drafts[2]!.occurredAt).getHours(), 19);
+  assert.equal(new Date(drafts[2]!.occurredAt).getMinutes(), 6);
+});
+
+test('微信支付通知卡片（wx.jpg 真实样式）：跳过“使用xxx支付”提取商户并识别付款方式与昨天时间', () => {
+  const snap = createInitialSnapshot();
+  const nowTs = new Date(2026, 11, 26, 16, 0, 0).getTime();
+
+  const draft = parseReceiptOcrToDraft(
+    {
+      engine: 'google_mlkit_zh',
+      fullText: `
+昨天 18:29
+交运行
+使用招商银行信用卡(5603)支付
+¥ 10.00
+账单详情 >
+我的账单 支付服务 优惠
+      `,
+    },
+    snap,
+    nowTs
+  );
+
+  assert.equal(draft.platform, 'wechat');
+  assert.equal(draft.amount, 1000);
+  assert.equal(draft.merchant, '交运行');
+  assert.equal(draft.accountId, 'acc_credit_card');
+  assert.equal(draft.categoryId, 'cat_trans_subway');
+  assert.equal(new Date(draft.occurredAt).getDate(), 25);
+  assert.equal(new Date(draft.occurredAt).getHours(), 18);
+  assert.equal(new Date(draft.occurredAt).getMinutes(), 29);
+});
+
+test('端侧 ML Kit 常见误识容错：¥ 识别为 Y/羊、小数点空格、状态词同行合并仍完整切分 3 笔', () => {
+  const snap = createInitialSnapshot();
+  const nowTs = new Date(2026, 11, 26, 16, 0, 0).getTime();
+
+  const drafts = parseReceiptOcrToDrafts(
+    {
+      engine: 'google_mlkit_zh',
+      fullText: `
+服务消息 支付消息
+ByteVirt LLC
+昨天 21:31
+付款成功
+Y 113.31
+查看详情 >
+付款方式 招商银行信用卡(5603)
+抵扣金额 招商银行立减金 0.10
+
+健力源餐饮运营
+昨天 11:50
+付款成功 羊 13 . 90
+查看详情 >
+付款方式 因公付(海尔团膳体验云)
+
+雪球交通卡
+星期四 19:06
+自动扣款成功 ¥10。00
+查看详情 >
+付款方式 花呗
+      `,
+    },
+    snap,
+    nowTs
+  );
+
+  assert.equal(drafts.length, 3);
+  assert.deepEqual(
+    drafts.map((d) => [d.merchant, d.amount, d.accountId]),
+    [
+      ['ByteVirt LLC', 11331, 'acc_credit_card'],
+      ['健力源餐饮运营', 1390, 'acc_alipay'],
+      ['雪球交通卡', 1000, 'acc_huabei'],
+    ]
+  );
 });

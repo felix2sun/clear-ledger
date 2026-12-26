@@ -13,7 +13,7 @@ import { resolveWritableLedgerId } from '../engine/ledgerEngine';
 import { ledgerActions } from '../store/ledgerStore';
 import { LedgerSnapshot } from '../types/ledger';
 import { centsToPlainInput, formatCents, yuanToCents } from '../utils/money';
-import { AutoFocusTextInput, useKeyboardHeight } from './AutoFocusTextInput';
+import { AutoFocusTextInput, useModalKeyboardPadding } from './AutoFocusTextInput';
 import { ToastBanner } from './ConfirmDialog';
 
 export interface BudgetSetupModalProps {
@@ -48,7 +48,7 @@ export function BudgetSetupModal({
   const [toast, setToast] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(
     null
   );
-  const keyboardHeight = useKeyboardHeight(visible);
+  const kb = useModalKeyboardPadding(visible);
 
   const loadForLedger = (lid: string) => {
     setTargetLedgerId(lid);
@@ -121,7 +121,10 @@ export function BudgetSetupModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}>
+      <View
+        onLayout={kb.onLayout}
+        style={[styles.backdrop, kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom }]}
+      >
         <Pressable style={styles.backdropTouch} onPress={onClose} />
         <View style={styles.sheet}>
           <View style={styles.header}>

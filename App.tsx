@@ -1,7 +1,8 @@
 import { StatusBar } from 'expo-status-bar';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Animated,
   Modal,
   Platform,
   Pressable,
@@ -29,10 +30,84 @@ import { ALL_LEDGERS_VIEW_ID, DEFAULT_LEDGER_ID, Transaction } from './src/types
 
 type MainTab = 'transactions' | 'reports' | 'assets' | 'manage';
 
+const USE_NATIVE_DRIVER = Platform.OS !== 'web';
+
+const MemoTransactionsScreen = React.memo(TransactionsScreen);
+const MemoReportsScreen = React.memo(ReportsScreen);
+const MemoAssetsScreen = React.memo(AssetsScreen);
+const MemoManageScreen = React.memo(ManageScreen);
+
+/**
+ * 后台隐藏 Tab 冻结最新 snapshot：
+ * 记账/改单时仅当前可见页重算，避免隐藏页（如统计报表）同步做全量统计；
+ * 切回该 Tab 时立刻同步最新 snapshot 做增量更新。
+ */
+function useActiveSnapshot<T>(value: T, isActive: boolean): T {
+  const frozenRef = useRef<T>(value);
+  if (isActive) {
+    frozenRef.current = value;
+  }
+  return frozenRef.current;
+}
+
+interface DockTabItemProps {
+  icon: string;
+  label: string;
+  active: boolean;
+  onPress: () => void;
+}
+
+const DockTabItem = React.memo(function DockTabItem({
+  icon,
+  label,
+  active,
+  onPress,
+}: DockTabItemProps) {
+  const scale = useRef(new Animated.Value(1)).current;
+
+  const handlePressIn = () => {
+    Animated.spring(scale, {
+      toValue: 0.88,
+      speed: 40,
+      bounciness: 0,
+      useNativeDriver: USE_NATIVE_DRIVER,
+    }).start();
+  };
+
+  const handlePressOut = () => {
+    Animated.spring(scale, {
+      toValue: 1,
+      speed: 24,
+      bounciness: 8,
+      useNativeDriver: USE_NATIVE_DRIVER,
+    }).start();
+  };
+
+  return (
+    <Pressable
+      style={({ pressed }) => [styles.tabItem, pressed && styles.tabItemPressed]}
+      onPressIn={handlePressIn}
+      onPressOut={handlePressOut}
+      onPress={onPress}
+    >
+      <Animated.View style={[styles.tabItemInner, { transform: [{ scale }] }]}>
+        <Text style={styles.tabIcon}>{icon}</Text>
+        <Text style={[styles.tabLabel, active && styles.tabLabelActive]}>{label}</Text>
+      </Animated.View>
+    </Pressable>
+  );
+});
+
 function MainAppContent() {
   const insets = useSafeAreaInsets();
   const { ready, snapshot, error, autoRecurringNotice } = useLedgerStore();
   const [activeTab, setActiveTab] = useState<MainTab>('transactions');
+  const [mountedTabs, setMountedTabs] = useState<Record<MainTab, boolean>>({
+    transactions: true,
+    reports: false,
+    assets: false,
+    manage: false,
+  });
   const [viewingAccountId, setViewingAccountId] = useState<string | null>(null);
 
   // 全局弹层控制：记一笔 / 编辑账单 / 待报销核销 / 截图识别 / 账本切换 / 预算配置
@@ -60,6 +135,73 @@ function MainAppContent() {
   useEffect(() => {
     void ledgerActions.initialize();
   }, []);
+
+  // 首屏就绪后在后台错峰预热其余 3 个 Tab，确保首次点击也能瞬切无停顿
+  useEffect(() => {
+    if (!ready) return;
+    const t1 = setTimeout(
+      () => setMountedTabs((prev) => (prev.assets ? prev : { ...prev, assets: true })),
+      260
+    );
+    const t2 = setTimeout(
+      () => setMountedTabs((prev) => (prev.reports ? prev : { ...prev, reports: true })),
+      560
+    );
+    const t3 = setTimeout(
+      () => setMountedTabs((prev) => (prev.manage ? prev : { ...prev, manage: true })),
+      860
+    );
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+      clearTimeout(t3);
+    };
+  }, [ready]);
+
+  const switchTab = useCallback((nextTab: MainTab) => {
+    setViewingAccountId(null);
+    setMountedTabs((prev) => (prev[nextTab] ? prev : { ...prev, [nextTab]: true }));
+    setActiveTab(nextTab);
+  }, []);
+
+  const handleClearExternalFilterAccount = useCallback(() => {
+    setJumpFilterAccountId(null);
+  }, []);
+
+  const handleOpenNewRecord = useCallback((ts?: number) => {
+    setRecordDate(ts ?? null);
+    setEditingTx(null);
+    setPrefillDraft(null);
+    setShowRecordModal(true);
+  }, []);
+
+  const handleEditTransaction = useCallback((tx: Transaction) => {
+    setEditingTx(tx);
+    setPrefillDraft(null);
+    setShowRecordModal(true);
+  }, []);
+
+  const handleOpenBudgetSetup = useCallback(() => {
+    setShowBudgetSetup(true);
+  }, []);
+
+  const handleViewAccountTransactions = useCallback((accId: string) => {
+    setViewingAccountId(accId);
+  }, []);
+
+  const handleOpenReimbursementModal = useCallback(() => {
+    setShowReimburseModal(true);
+  }, []);
+
+  const handleSelectTransactionsTab = useCallback(() => switchTab('transactions'), [switchTab]);
+  const handleSelectReportsTab = useCallback(() => switchTab('reports'), [switchTab]);
+  const handleSelectAssetsTab = useCallback(() => switchTab('assets'), [switchTab]);
+  const handleSelectManageTab = useCallback(() => switchTab('manage'), [switchTab]);
+
+  const transactionsSnapshot = useActiveSnapshot(snapshot, activeTab === 'transactions');
+  const reportsSnapshot = useActiveSnapshot(snapshot, activeTab === 'reports');
+  const assetsSnapshot = useActiveSnapshot(snapshot, activeTab === 'assets');
+  const manageSnapshot = useActiveSnapshot(snapshot, activeTab === 'manage');
 
   useEffect(() => {
     if (autoRecurringNotice) {
@@ -230,64 +372,74 @@ function MainAppContent() {
         {error && <ToastBanner message={error} type="error" />}
         {globalToast && <ToastBanner message={globalToast} type={globalToastType} />}
 
-        {/* 主页面切换区 */}
+        {/* 主页面切换区：常驻保活 + 隐藏切换，避免每次切 Tab 重建整棵视图树造成停顿 */}
         <View style={styles.body}>
-          {activeTab === 'transactions' && (
-            <TransactionsScreen
-              snapshot={snapshot}
-              externalFilterAccountId={jumpFilterAccountId}
-              onClearExternalFilterAccount={() => setJumpFilterAccountId(null)}
-              onOpenNewRecord={(ts) => {
-                setRecordDate(ts ?? null);
-                setEditingTx(null);
-                setPrefillDraft(null);
-                setShowRecordModal(true);
-              }}
-              onEditTransaction={(tx) => {
-                setEditingTx(tx);
-                setPrefillDraft(null);
-                setShowRecordModal(true);
-              }}
-              onOpenBudgetSetup={() => setShowBudgetSetup(true)}
-            />
+          {mountedTabs.transactions && (
+            <View
+              style={[
+                styles.tabPane,
+                activeTab !== 'transactions' && styles.tabPaneHidden,
+              ]}
+            >
+              <MemoTransactionsScreen
+                snapshot={transactionsSnapshot}
+                externalFilterAccountId={jumpFilterAccountId}
+                onClearExternalFilterAccount={handleClearExternalFilterAccount}
+                onOpenNewRecord={handleOpenNewRecord}
+                onEditTransaction={handleEditTransaction}
+                onOpenBudgetSetup={handleOpenBudgetSetup}
+              />
+            </View>
           )}
 
-          {activeTab === 'reports' && (
-            <ReportsScreen
-              snapshot={snapshot}
-              onEditTransaction={(tx) => {
-                setEditingTx(tx);
-                setPrefillDraft(null);
-                setShowRecordModal(true);
-              }}
-              onOpenBudgetSetup={() => setShowBudgetSetup(true)}
-            />
+          {mountedTabs.reports && (
+            <View
+              style={[
+                styles.tabPane,
+                activeTab !== 'reports' && styles.tabPaneHidden,
+              ]}
+            >
+              <MemoReportsScreen
+                snapshot={reportsSnapshot}
+                onEditTransaction={handleEditTransaction}
+                onOpenBudgetSetup={handleOpenBudgetSetup}
+              />
+            </View>
           )}
 
-          {activeTab === 'assets' &&
-            (viewingAccountId ? (
-              <AccountTransactionsScreen
-                snapshot={snapshot}
-                accountId={viewingAccountId}
-                onBack={() => setViewingAccountId(null)}
-                onEditTransaction={(tx) => {
-                  setEditingTx(tx);
-                  setPrefillDraft(null);
-                  setShowRecordModal(true);
-                }}
-              />
-            ) : (
-              <AssetsScreen
-                snapshot={snapshot}
-                onViewAccountTransactions={(accId) => {
-                  setViewingAccountId(accId);
-                }}
-                onOpenReimbursementModal={() => setShowReimburseModal(true)}
-              />
-            ))}
+          {mountedTabs.assets && (
+            <View
+              style={[
+                styles.tabPane,
+                activeTab !== 'assets' && styles.tabPaneHidden,
+              ]}
+            >
+              {viewingAccountId ? (
+                <AccountTransactionsScreen
+                  snapshot={assetsSnapshot}
+                  accountId={viewingAccountId}
+                  onBack={() => setViewingAccountId(null)}
+                  onEditTransaction={handleEditTransaction}
+                />
+              ) : (
+                <MemoAssetsScreen
+                  snapshot={assetsSnapshot}
+                  onViewAccountTransactions={handleViewAccountTransactions}
+                  onOpenReimbursementModal={handleOpenReimbursementModal}
+                />
+              )}
+            </View>
+          )}
 
-          {activeTab === 'manage' && (
-            <ManageScreen snapshot={snapshot} initialSection={manageInitialSection} />
+          {mountedTabs.manage && (
+            <View
+              style={[
+                styles.tabPane,
+                activeTab !== 'manage' && styles.tabPaneHidden,
+              ]}
+            >
+              <MemoManageScreen snapshot={manageSnapshot} initialSection={manageInitialSection} />
+            </View>
           )}
         </View>
 
@@ -303,44 +455,25 @@ function MainAppContent() {
             },
           ]}
         >
-          <Pressable
-            style={styles.tabItem}
-            onPress={() => {
-              setViewingAccountId(null);
-              setActiveTab('transactions');
-            }}
-          >
-            <Text style={styles.tabIcon}>📒</Text>
-            <Text
-              style={[
-                styles.tabLabel,
-                activeTab === 'transactions' && styles.tabLabelActive,
-              ]}
-            >
-              明细
-            </Text>
-          </Pressable>
+          <DockTabItem
+            icon="📒"
+            label="明细"
+            active={activeTab === 'transactions'}
+            onPress={handleSelectTransactionsTab}
+          />
+
+          <DockTabItem
+            icon="📊"
+            label="统计"
+            active={activeTab === 'reports'}
+            onPress={handleSelectReportsTab}
+          />
 
           <Pressable
-            style={styles.tabItem}
-            onPress={() => {
-              setViewingAccountId(null);
-              setActiveTab('reports');
-            }}
-          >
-            <Text style={styles.tabIcon}>📊</Text>
-            <Text
-              style={[
-                styles.tabLabel,
-                activeTab === 'reports' && styles.tabLabelActive,
-              ]}
-            >
-              统计
-            </Text>
-          </Pressable>
-
-          <Pressable
-            style={styles.fabButton}
+            style={({ pressed }) => [
+              styles.fabButton,
+              pressed && styles.fabButtonPressed,
+            ]}
             onPress={() => {
               setRecordDate(null);
               setEditingTx(null);
@@ -352,35 +485,19 @@ function MainAppContent() {
             <Text style={styles.fabLabel}>记一笔</Text>
           </Pressable>
 
-          <Pressable
-            style={styles.tabItem}
-            onPress={() => {
-              setViewingAccountId(null);
-              setActiveTab('assets');
-            }}
-          >
-            <Text style={styles.tabIcon}>💼</Text>
-            <Text
-              style={[styles.tabLabel, activeTab === 'assets' && styles.tabLabelActive]}
-            >
-              资产
-            </Text>
-          </Pressable>
+          <DockTabItem
+            icon="💼"
+            label="资产"
+            active={activeTab === 'assets'}
+            onPress={handleSelectAssetsTab}
+          />
 
-          <Pressable
-            style={styles.tabItem}
-            onPress={() => {
-              setViewingAccountId(null);
-              setActiveTab('manage');
-            }}
-          >
-            <Text style={styles.tabIcon}>⚙️</Text>
-            <Text
-              style={[styles.tabLabel, activeTab === 'manage' && styles.tabLabelActive]}
-            >
-              管理
-            </Text>
-          </Pressable>
+          <DockTabItem
+            icon="⚙️"
+            label="管理"
+            active={activeTab === 'manage'}
+            onPress={handleSelectManageTab}
+          />
         </View>
 
         {/* 记一笔 / 编辑账单全局弹窗 */}
@@ -410,7 +527,7 @@ function MainAppContent() {
           onClose={() => setShowBatchOcrModal(false)}
           onJumpToOcrSettings={() => {
             setManageInitialSection('ocr');
-            setActiveTab('manage');
+            switchTab('manage');
           }}
           onSingleDraftReady={(draft) => {
             setEditingTx(null);
@@ -606,6 +723,12 @@ const styles = StyleSheet.create({
   body: {
     flex: 1,
   },
+  tabPane: {
+    flex: 1,
+  },
+  tabPaneHidden: {
+    display: 'none',
+  },
   tabBar: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -621,7 +744,15 @@ const styles = StyleSheet.create({
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 2,
+    paddingVertical: 4,
+    borderRadius: 12,
+  },
+  tabItemPressed: {
+    backgroundColor: COLORS.primarySoft,
+  },
+  tabItemInner: {
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   tabIcon: {
     fontSize: 17,
@@ -645,6 +776,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 4,
     marginHorizontal: 6,
+  },
+  fabButtonPressed: {
+    opacity: 0.82,
+    transform: [{ scale: 0.95 }],
   },
   fabPlus: {
     fontSize: 18,

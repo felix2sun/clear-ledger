@@ -85,6 +85,39 @@ export function BatchOcrReviewModal({
     [snapshot.accounts]
   );
 
+  const accountById = useMemo(() => {
+    const map = new Map(snapshot.accounts.map((a) => [a.id, a]));
+    return map;
+  }, [snapshot.accounts]);
+
+  const categoryIndex = useMemo(() => {
+    const byId = new Map(snapshot.categories.map((c) => [c.id, c]));
+    const primaryExpense = snapshot.categories
+      .filter((c) => !c.isArchived && c.type === 'expense' && c.parentId === null && !c.systemKey)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    const primaryIncome = snapshot.categories
+      .filter((c) => !c.isArchived && c.type === 'income' && c.parentId === null && !c.systemKey)
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+    const childrenByParent = new Map<string, typeof snapshot.categories>();
+    for (const c of snapshot.categories) {
+      if (c.isArchived || !c.parentId || c.systemKey) continue;
+      const list = childrenByParent.get(c.parentId);
+      if (list) list.push(c);
+      else childrenByParent.set(c.parentId, [c]);
+    }
+    for (const list of childrenByParent.values()) {
+      list.sort((a, b) => a.sortOrder - b.sortOrder);
+    }
+    return {
+      byId,
+      primaryByType: {
+        expense: primaryExpense,
+        income: primaryIncome,
+      },
+      childrenByParent,
+    };
+  }, [snapshot.categories]);
+
   const toggleCheck = (id: string) => {
     setCheckedIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
@@ -145,7 +178,7 @@ export function BatchOcrReviewModal({
             <Text style={styles.title}>
               {showSetupGuide
                 ? '📷 截图识别记账'
-                : `批量识图确认（共 ${drafts.length} 张）`}
+                : `批量识图确认（共 ${drafts.length} 笔）`}
             </Text>
             <Pressable onPress={onClose}>
               <Text style={styles.closeText}>关闭</Text>
@@ -212,10 +245,8 @@ export function BatchOcrReviewModal({
                   const checked = checkedIds.includes(item.id);
                   const expanded = expandedEditId === item.id;
                   const catInfo = getCategoryDisplayPath(snapshot.categories, item.categoryId);
-                  const acc = snapshot.accounts.find((a) => a.id === item.accountId);
-                  const toAcc = item.toAccountId
-                    ? snapshot.accounts.find((a) => a.id === item.toAccountId)
-                    : null;
+                  const acc = accountById.get(item.accountId);
+                  const toAcc = item.toAccountId ? accountById.get(item.toAccountId) ?? null : null;
 
                   const accent =
                     item.type === 'income'
@@ -420,21 +451,25 @@ export function BatchOcrReviewModal({
                                   ))}
                               </View>
                             </>
-                          ) : (
-                            <>
-                              <Text style={styles.inlineLabel}>分类</Text>
-                              <View style={styles.chipsWrap}>
-                                {snapshot.categories
-                                  .filter(
-                                    (c) =>
-                                      !c.isArchived && c.type === item.type && !c.systemKey
-                                  )
-                                  .map((c) => {
-                                    const label = getCategoryDisplayPath(
-                                      snapshot.categories,
-                                      c.id
-                                    ).label;
-                                    const active = item.categoryId === c.id;
+                          ) : (() => {
+                            const primaryCats =
+                              categoryIndex.primaryByType[item.type] ?? [];
+                            const selectedCat = item.categoryId
+                              ? categoryIndex.byId.get(item.categoryId)
+                              : undefined;
+                            const activePrimaryId = selectedCat
+                              ? selectedCat.parentId ?? selectedCat.id
+                              : null;
+                            const secondaryCats = activePrimaryId
+                              ? categoryIndex.childrenByParent.get(activePrimaryId) ?? []
+                              : [];
+
+                            return (
+                              <>
+                                <Text style={styles.inlineLabel}>一级分类</Text>
+                                <View style={styles.chipsWrap}>
+                                  {primaryCats.map((c) => {
+                                    const active = activePrimaryId === c.id;
                                     return (
                                       <Pressable
                                         key={c.id}
@@ -449,14 +484,50 @@ export function BatchOcrReviewModal({
                                             active && styles.miniChipTextActive,
                                           ]}
                                         >
-                                          {c.icon} {label}
+                                          {c.icon} {c.name}
                                         </Text>
                                       </Pressable>
                                     );
                                   })}
-                              </View>
-                            </>
-                          )}
+                                </View>
+
+                                {secondaryCats.length > 0 && (
+                                  <>
+                                    <Text style={styles.inlineLabel}>二级分类</Text>
+                                    <View style={styles.chipsWrap}>
+                                      {secondaryCats.map((sub) => {
+                                        const active = item.categoryId === sub.id;
+                                        return (
+                                          <Pressable
+                                            key={sub.id}
+                                            style={[
+                                              styles.miniChip,
+                                              styles.subMiniChip,
+                                              active && styles.miniChipActive,
+                                            ]}
+                                            onPress={() =>
+                                              updateDraftField(item.id, {
+                                                categoryId: active ? activePrimaryId : sub.id,
+                                              })
+                                            }
+                                          >
+                                            <Text
+                                              style={[
+                                                styles.miniChipText,
+                                                active && styles.miniChipTextActive,
+                                              ]}
+                                            >
+                                              {sub.icon} {sub.name}
+                                            </Text>
+                                          </Pressable>
+                                        );
+                                      })}
+                                    </View>
+                                  </>
+                                )}
+                              </>
+                            );
+                          })()}
 
                           {/* 备注微调 */}
                           <View style={styles.inlineRow}>
@@ -759,6 +830,10 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.bgMuted,
     borderWidth: 1,
     borderColor: COLORS.border,
+  },
+  subMiniChip: {
+    backgroundColor: COLORS.primarySoft,
+    borderColor: COLORS.divider,
   },
   miniChipActive: {
     backgroundColor: COLORS.primary,

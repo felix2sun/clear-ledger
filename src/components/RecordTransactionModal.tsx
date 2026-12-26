@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Keyboard,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -8,6 +9,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS, PRESET_TAG_COLORS } from '../constants/theme';
 import {
   getCategoryDisplayPath,
@@ -56,6 +58,7 @@ export function RecordTransactionModal({
   onClose,
   onSaved,
 }: RecordTransactionModalProps) {
+  const insets = useSafeAreaInsets();
   const activeAccounts = useMemo(
     () => snapshot.accounts.filter((a) => !a.isArchived && !a.isHidden),
     [snapshot.accounts]
@@ -709,7 +712,7 @@ export function RecordTransactionModal({
                     {tab === 'transfer' && (
                       <Text style={styles.transferCatTitle}>转账分类（可选，再次点击取消）</Text>
                     )}
-                    {/* 紧凑版一级分类网格（每行 5 个，紧凑小巧） */}
+                    {/* 紧凑版一级分类网格（每行 4 个，图标与文字横排以减小高度） */}
                     <View style={styles.primaryCatGrid}>
                       {primaryCategories.map((cat) => {
                         const active = selectedPrimaryCatId === cat.id;
@@ -1115,7 +1118,15 @@ export function RecordTransactionModal({
               onCollapse={() => setKeypadVisible(false)}
             />
           ) : (
-            <View style={styles.collapsedFooter}>
+            <View
+              style={[
+                styles.collapsedFooter,
+                {
+                  paddingBottom:
+                    Platform.OS === 'web' ? 16 : Math.max(insets.bottom, 12) + 10,
+                },
+              ]}
+            >
               {!editingTransaction && (
                 <Pressable
                   style={styles.footerSecondaryBtn}
@@ -1294,24 +1305,26 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   primaryCatItem: {
-    width: '18.5%',
-    paddingVertical: 5,
-    paddingHorizontal: 2,
+    width: '23.3%',
+    flexDirection: 'row',
+    paddingVertical: 6,
+    paddingHorizontal: 5,
     borderRadius: 10,
     backgroundColor: COLORS.bgMuted,
     borderWidth: 1,
     borderColor: 'transparent',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 3,
   },
   primaryCatIcon: {
-    fontSize: 16,
+    fontSize: 14,
   },
   primaryCatName: {
-    fontSize: 11,
+    fontSize: 12,
     color: COLORS.textSecondary,
-    marginTop: 2,
     fontWeight: '500',
+    flexShrink: 1,
   },
   subCatBox: {
     backgroundColor: COLORS.bgMuted,

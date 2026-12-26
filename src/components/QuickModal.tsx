@@ -11,7 +11,7 @@ import {
   ViewStyle,
 } from 'react-native';
 import { COLORS } from '../constants/theme';
-import { useKeyboardHeight } from './AutoFocusTextInput';
+import { useModalKeyboardPadding } from './AutoFocusTextInput';
 
 const USE_NATIVE = Platform.OS !== 'web';
 
@@ -51,7 +51,7 @@ export function QuickModal({
 }: QuickModalProps) {
   const [mounted, setMounted] = useState(visible);
   const progress = useRef(new Animated.Value(visible ? 1 : 0)).current;
-  const keyboardHeight = useKeyboardHeight(mounted && !inline);
+  const kb = useModalKeyboardPadding(mounted && !inline);
 
   useEffect(() => {
     if (visible) {
@@ -96,10 +96,11 @@ export function QuickModal({
 
   const body = (
     <View
+      onLayout={!inline ? kb.onLayout : undefined}
       style={[
         styles.root,
         placement === 'center' && styles.rootCenter,
-        !inline && keyboardHeight > 0 && { paddingBottom: keyboardHeight },
+        !inline && kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom },
       ]}
       pointerEvents={visible ? 'auto' : 'none'}
     >

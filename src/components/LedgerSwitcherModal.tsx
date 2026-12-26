@@ -17,7 +17,7 @@ import {
   LedgerBook,
   LedgerSnapshot,
 } from '../types/ledger';
-import { AutoFocusTextInput, useKeyboardHeight } from './AutoFocusTextInput';
+import { AutoFocusTextInput, useModalKeyboardPadding } from './AutoFocusTextInput';
 import { ConfirmDialog, ToastBanner } from './ConfirmDialog';
 
 export interface LedgerSwitcherModalProps {
@@ -59,7 +59,7 @@ export function LedgerSwitcherModal({
   const [toast, setToast] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(
     null
   );
-  const keyboardHeight = useKeyboardHeight(visible);
+  const kb = useModalKeyboardPadding(visible);
 
   const showToast = (text: string, type: 'info' | 'error' | 'success' = 'info') => {
     setToast({ text, type });
@@ -104,7 +104,10 @@ export function LedgerSwitcherModal({
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <View style={[styles.backdrop, keyboardHeight > 0 && { paddingBottom: keyboardHeight }]}>
+      <View
+        onLayout={kb.onLayout}
+        style={[styles.backdrop, kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom }]}
+      >
         <Pressable style={styles.backdropTouch} onPress={onClose} />
         <View style={styles.sheet}>
           <View style={styles.header}>
