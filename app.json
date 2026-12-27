@@ -2,17 +2,18 @@
   "expo": {
     "name": "简账",
     "slug": "clear-ledger",
-    "version": "2.5.1",
+    "version": "2.6.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
+    "scheme": "clearledger",
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.felix2sun.clearledger"
     },
     "android": {
       "package": "com.felix2sun.clearledger",
-      "versionCode": 6,
+      "versionCode": 7,
       "adaptiveIcon": {
         "backgroundColor": "#FFFFFF",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -32,7 +33,8 @@
           "photosPermission": "允许访问相册以选择微信、支付宝或银行支付截图进行自动记账",
           "microphonePermission": false
         }
-      ]
+      ],
+      "./modules/share-intent/app.plugin.js"
     ]
   }
 }

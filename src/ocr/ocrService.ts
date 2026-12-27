@@ -3,6 +3,7 @@ import {
   isNativeOcrAvailable,
   recognizeImageWithNativeOcr,
 } from '../../modules/native-ocr';
+import { readSharedImageDataUrl, SharedImage } from '../../modules/share-intent';
 import { getCategoryDisplayPath } from '../engine/ledgerEngine';
 import { getAccountTypes } from '../engine/v3Engine';
 import { CloudOcrConfig, LedgerSnapshot } from '../types/ledger';
@@ -318,12 +319,13 @@ async function recognizeViaCloudVision(
   asset: ImagePicker.ImagePickerAsset,
   snapshot: LedgerSnapshot,
   config: CloudOcrConfig,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  loadDataUrl?: (asset: ImagePicker.ImagePickerAsset) => Promise<string>
 ): Promise<ParsedReceiptDraft[]> {
   if (signal?.aborted) {
     throw new OcrCanceledError();
   }
-  const dataUrl = await resolveAssetDataUrl(asset);
+  const dataUrl = await (loadDataUrl ? loadDataUrl(asset) : resolveAssetDataUrl(asset));
   if (signal?.aborted) {
     throw new OcrCanceledError();
   }
@@ -587,9 +589,60 @@ export async function pickAndRecognizeScreenshots(
     };
   }
 
+  return recognizeScreenshotAssets(pickerResult.assets, snapshot, onProgress, signal);
+}
+
+/**
+ * 处理其他 App 分享进来的截图（系统分享面板 → 简账），复用与相册选图相同的识别流水线。
+ * 调用方需在流程结束后调用 clearSharedImages 清理沙箱文件。
+ */
+export async function recognizeSharedImages(
+  images: SharedImage[],
+  snapshot: LedgerSnapshot,
+  onProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal
+): Promise<PickAndRecognizeResult> {
+  const assets: ImagePicker.ImagePickerAsset[] = images.map((image) => ({
+    uri: image.uri,
+    mimeType: image.mimeType,
+    fileName: image.name,
+    // 分享图片没有 Base64 字段，云端识图时由 loadDataUrl 按需读取
+    base64: undefined,
+    width: 0,
+    height: 0,
+    type: 'image',
+    assetId: null,
+    duration: null,
+    exif: null,
+  }));
+  const loadDataUrl = (asset: ImagePicker.ImagePickerAsset) =>
+    readSharedImageDataUrl(asset.uri);
+  return recognizeScreenshotAssets(assets, snapshot, onProgress, signal, loadDataUrl);
+}
+
+async function recognizeScreenshotAssets(
+  assets: ImagePicker.ImagePickerAsset[],
+  snapshot: LedgerSnapshot,
+  onProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal,
+  loadDataUrl?: (asset: ImagePicker.ImagePickerAsset) => Promise<string>
+): Promise<PickAndRecognizeResult> {
+  const nativeAvailable = isNativeOcrAvailable();
+  const cloudConfig = snapshot.cloudOcrConfig;
+  const cloudReady = Boolean(cloudConfig?.enabled && cloudConfig.apiKey.trim());
+
+  if (!nativeAvailable && !cloudReady) {
+    return {
+      canceled: false,
+      needsSetupGuide: true,
+      drafts: [],
+      errors: [],
+    };
+  }
+
   const drafts: ParsedReceiptDraft[] = [];
   const errors: string[] = [];
-  const total = pickerResult.assets.length;
+  const total = assets.length;
 
   for (let i = 0; i < total; i += 1) {
     if (signal?.aborted) {
@@ -601,7 +654,7 @@ export async function pickAndRecognizeScreenshots(
       };
     }
 
-    const asset = pickerResult.assets[i]!;
+    const asset = assets[i]!;
     onProgress?.(i, total);
 
     try {
@@ -634,7 +687,7 @@ export async function pickAndRecognizeScreenshots(
 
       // 2. 若无原生模块（Expo Go / Web）或原生未识别出金额且用户开启了云端视觉兜底，走多模态 API（支持单笔 & 多笔列表）
       if (itemDrafts.length === 0 && cloudReady && cloudConfig) {
-        itemDrafts = await recognizeViaCloudVision(asset, snapshot, cloudConfig, signal);
+        itemDrafts = await recognizeViaCloudVision(asset, snapshot, cloudConfig, signal, loadDataUrl);
       }
 
       if (signal?.aborted) {

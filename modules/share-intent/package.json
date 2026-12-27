@@ -1,0 +1,12 @@
+{
+  "name": "share-intent",
+  "version": "1.0.0",
+  "description": "Receive images shared from other apps (Android ACTION_SEND / iOS Share Extension) and hand them to the OCR pipeline",
+  "main": "index.ts",
+  "license": "MIT",
+  "author": "felix2sun",
+  "homepage": "https://github.com/felix2sun/clear-ledger",
+  "peerDependencies": {
+    "expo": "*"
+  }
+}

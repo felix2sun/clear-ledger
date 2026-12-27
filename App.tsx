@@ -20,8 +20,19 @@ import { LedgerSwitcherModal } from './src/components/LedgerSwitcherModal';
 import { RecordTransactionModal } from './src/components/RecordTransactionModal';
 import { ReimbursementModal } from './src/components/ReimbursementModal';
 import { COLORS } from './src/constants/theme';
-import { pickAndRecognizeScreenshots } from './src/ocr/ocrService';
+import {
+  pickAndRecognizeScreenshots,
+  PickAndRecognizeResult,
+  recognizeSharedImages,
+} from './src/ocr/ocrService';
 import { ParsedReceiptDraft } from './src/ocr/receiptParser';
+import {
+  addShareIntentListener,
+  clearSharedImages,
+  getInitialSharedImages,
+  isShareIntentAvailable,
+  SharedImage,
+} from './modules/share-intent';
 import { AccountTransactionsScreen } from './src/screens/AccountTransactionsScreen';
 import { AssetsScreen } from './src/screens/AssetsScreen';
 import { ManageScreen, ManageSectionKey } from './src/screens/ManageScreen';
@@ -127,6 +138,7 @@ function MainAppContent() {
   const [showOcrSetupGuide, setShowOcrSetupGuide] = useState(false);
   const [ocrRecognizingText, setOcrRecognizingText] = useState<string | null>(null);
   const ocrAbortRef = useRef<AbortController | null>(null);
+  const sharedInboxUrisRef = useRef<string[]>([]);
   const [manageInitialSection, setManageInitialSection] = useState<ManageSectionKey | undefined>(
     undefined
   );
@@ -254,6 +266,14 @@ function MainAppContent() {
     triggerGlobalToast('已中断识图', 'info');
   };
 
+  const cleanupSharedInbox = () => {
+    if (sharedInboxUrisRef.current.length > 0) {
+      const urisToClear = sharedInboxUrisRef.current;
+      sharedInboxUrisRef.current = [];
+      void clearSharedImages(urisToClear);
+    }
+  };
+
   const handleLaunchScreenshotOcr = async () => {
     ocrAbortRef.current?.abort();
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -273,56 +293,145 @@ function MainAppContent() {
 
       if (ocrAbortRef.current === controller) {
         ocrAbortRef.current = null;
+        setOcrRecognizingText(null);
       }
-      setOcrRecognizingText(null);
 
       if (res.canceled || controller?.signal.aborted) {
         return;
       }
-
-      if (res.needsSetupGuide) {
-        setShowRecordModal(false);
-        setBatchDrafts([]);
-        setShowOcrSetupGuide(true);
-        setShowBatchOcrModal(true);
-        return;
-      }
-
-      if (res.drafts.length === 1) {
-        setEditingTx(null);
-        setPrefillDraft(res.drafts[0]!);
-        setShowRecordModal(true);
-        if (res.errors.length > 0) {
-          triggerGlobalToast(
-            `已识别 1 张，另有 ${res.errors.length} 张失败：${res.errors[0]}`,
-            'error'
-          );
-        }
-        return;
-      }
-
-      if (res.drafts.length > 1) {
-        setShowRecordModal(false);
-        setShowOcrSetupGuide(false);
-        setBatchDrafts(res.drafts);
-        setShowBatchOcrModal(true);
-        if (res.errors.length > 0) {
-          triggerGlobalToast(
-            `成功识别 ${res.drafts.length} 张，${res.errors.length} 张失败：${res.errors[0]}`,
-            'error'
-          );
-        }
-        return;
-      }
-
-      if (res.errors.length > 0) {
-        triggerGlobalToast(res.errors[0]!, 'error');
-      }
+      applyOcrResult(res);
     } catch (err: any) {
-      setOcrRecognizingText(null);
-      triggerGlobalToast(err?.message || '截图识别出错', 'error');
+      if (ocrAbortRef.current === controller) {
+        ocrAbortRef.current = null;
+        setOcrRecognizingText(null);
+      }
+      if (!controller?.signal.aborted) {
+        triggerGlobalToast(err?.message || '截图识别出错', 'error');
+      }
     }
   };
+
+  /** 其他 App 分享截图到简账：跳过相册选图，直接走同一条识别流水线 */
+  const handleSharedImages = async (images: SharedImage[]) => {
+    ocrAbortRef.current?.abort();
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    ocrAbortRef.current = controller;
+    const uris = images.map((image) => image.uri);
+
+    cleanupSharedInbox();
+
+    try {
+      const res = await recognizeSharedImages(
+        images,
+        snapshot,
+        (done, total) => {
+          if (controller?.signal.aborted) return;
+          if (total > 0) {
+            setOcrRecognizingText(`正在识别分享的截图 (${Math.min(done + 1, total)}/${total})...`);
+          }
+        },
+        controller?.signal
+      );
+
+      if (ocrAbortRef.current === controller) {
+        ocrAbortRef.current = null;
+        setOcrRecognizingText(null);
+      }
+
+      if (res.canceled || controller?.signal.aborted) {
+        void clearSharedImages(uris);
+        return;
+      }
+
+      // 识别结果弹窗里的缩略图要引用这些文件，保留到弹窗关闭时统一清理；否则立即清理
+      if (res.needsSetupGuide || res.drafts.length > 0) {
+        sharedInboxUrisRef.current = uris;
+      } else {
+        void clearSharedImages(uris);
+      }
+      applyOcrResult(res);
+    } catch (err: any) {
+      if (ocrAbortRef.current === controller) {
+        ocrAbortRef.current = null;
+        setOcrRecognizingText(null);
+      }
+      void clearSharedImages(uris);
+      if (!controller?.signal.aborted) {
+        triggerGlobalToast(err?.message || '分享的截图识别出错', 'error');
+      }
+    }
+  };
+
+  const applyOcrResult = (res: PickAndRecognizeResult) => {
+    if (res.needsSetupGuide) {
+      setShowRecordModal(false);
+      setBatchDrafts([]);
+      setShowOcrSetupGuide(true);
+      setShowBatchOcrModal(true);
+      return;
+    }
+
+    if (res.drafts.length === 1) {
+      setShowBatchOcrModal(false);
+      setShowOcrSetupGuide(false);
+      setEditingTx(null);
+      setPrefillDraft(res.drafts[0]!);
+      setShowRecordModal(true);
+      if (res.errors.length > 0) {
+        triggerGlobalToast(
+          `已识别 1 张，另有 ${res.errors.length} 张失败：${res.errors[0]}`,
+          'error'
+        );
+      }
+      return;
+    }
+
+    if (res.drafts.length > 1) {
+      setShowRecordModal(false);
+      setShowOcrSetupGuide(false);
+      setBatchDrafts(res.drafts);
+      setShowBatchOcrModal(true);
+      if (res.errors.length > 0) {
+        triggerGlobalToast(
+          `成功识别 ${res.drafts.length} 张，${res.errors.length} 张失败：${res.errors[0]}`,
+          'error'
+        );
+      }
+      return;
+    }
+
+    if (res.errors.length > 0) {
+      triggerGlobalToast(res.errors[0]!, 'error');
+    } else {
+      triggerGlobalToast('未在截图中识别到账单金额', 'info');
+    }
+  };
+
+  const sharedImagesHandlerRef = useRef(handleSharedImages);
+  useEffect(() => {
+    sharedImagesHandlerRef.current = handleSharedImages;
+  });
+
+  // 识图结果弹窗关闭后及时清理沙箱里的分享图片
+  useEffect(() => {
+    if (!showRecordModal && !showBatchOcrModal && ocrRecognizingText === null) {
+      cleanupSharedInbox();
+    }
+  }, [showRecordModal, showBatchOcrModal, ocrRecognizingText]);
+
+  // 系统分享：热启动/回前台走事件，冷启动在数据就绪后取一次暂存的分享图片
+  useEffect(() => {
+    if (!ready || !isShareIntentAvailable()) return;
+    const unsubscribe = addShareIntentListener((images) => {
+      void sharedImagesHandlerRef.current(images);
+    });
+    void getInitialSharedImages().then((images) => {
+      if (images.length > 0) {
+        void sharedImagesHandlerRef.current(images);
+      }
+    });
+    return unsubscribe;
+  }, [ready]);
 
   const splashOverlay = !splashDone ? (
     <Animated.View
