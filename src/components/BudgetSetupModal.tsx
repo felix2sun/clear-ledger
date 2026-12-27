@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -64,12 +64,15 @@ export function BudgetSetupModal({
     setCatInputs(nextCatMap);
   };
 
-  useEffect(() => {
-    if (!visible) return;
-    setToast(null);
-    const initialLid = resolveWritableLedgerId(snapshot);
-    loadForLedger(initialLid);
-  }, [visible]);
+  // 打开弹窗时在渲染期载入该账本的预算（不经过 effect，首帧即为初始值）
+  const [appliedVisible, setAppliedVisible] = useState<boolean | null>(null);
+  if (appliedVisible !== visible) {
+    setAppliedVisible(visible);
+    if (visible) {
+      setToast(null);
+      loadForLedger(resolveWritableLedgerId(snapshot));
+    }
+  }
 
   const categorySumCents = useMemo(() => {
     let sum = 0;

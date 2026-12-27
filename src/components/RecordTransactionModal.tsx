@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Keyboard,
   Platform,
@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { COLORS, PRESET_TAG_COLORS } from '../constants/theme';
+import { useNow } from '../hooks/useNow';
 import {
   getCategoryDisplayPath,
   getTransactionLedgerId,
@@ -59,6 +60,7 @@ export function RecordTransactionModal({
   onSaved,
 }: RecordTransactionModalProps) {
   const insets = useSafeAreaInsets();
+  const now = useNow(visible);
   const activeAccounts = useMemo(
     () => snapshot.accounts.filter((a) => !a.isArchived && !a.isHidden),
     [snapshot.accounts]
@@ -100,7 +102,7 @@ export function RecordTransactionModal({
   const [feeInput, setFeeInput] = useState<string>('');
   const [showFeeInput, setShowFeeInput] = useState(false);
 
-  const [occurredAt, setOccurredAt] = useState<number>(Date.now());
+  const [occurredAt, setOccurredAt] = useState<number>(() => Date.now());
   const [showDateTimePicker, setShowDateTimePicker] = useState(false);
   const [showAccountPicker, setShowAccountPicker] = useState<'main' | 'to' | null>(null);
 
@@ -154,9 +156,32 @@ export function RecordTransactionModal({
       .sort((a, b) => a.sortOrder - b.sortOrder);
   }, [snapshot.categories, selectedPrimaryCatId, tab]);
 
-  // 初始化或打开弹窗时重置状态（默认收起数字键盘，点击金额时再弹出）
-  useEffect(() => {
-    if (!visible) return;
+  // 初始化或打开弹窗时重置状态（默认收起数字键盘，点击金额时再弹出）。
+  // 在渲染期对比上一次的输入并直接重置：不经过 effect，首帧就是重置后的状态，不会先闪一下旧内容
+  const [appliedOpenInput, setAppliedOpenInput] = useState<{
+    visible: boolean;
+    editingTransaction: Transaction | null;
+    prefillDraft: ParsedReceiptDraft | null;
+    initialOccurredAt: number | null;
+    initialAccountId: string | null;
+  } | null>(null);
+  const openInputChanged =
+    !appliedOpenInput ||
+    appliedOpenInput.visible !== visible ||
+    appliedOpenInput.editingTransaction !== editingTransaction ||
+    appliedOpenInput.prefillDraft !== prefillDraft ||
+    appliedOpenInput.initialOccurredAt !== initialOccurredAt ||
+    appliedOpenInput.initialAccountId !== initialAccountId;
+  if (openInputChanged) {
+    setAppliedOpenInput({
+      visible,
+      editingTransaction,
+      prefillDraft,
+      initialOccurredAt,
+      initialAccountId,
+    });
+  }
+  if (openInputChanged && visible) {
     setToast(null);
     setKeypadVisible(false);
     setShowDateTimePicker(false);
@@ -212,7 +237,7 @@ export function RecordTransactionModal({
       setToAccountId(prefillDraft.toAccountId || secondAccId);
       setFeeInput(prefillDraft.feeAmount > 0 ? centsToPlainInput(prefillDraft.feeAmount) : '');
       setShowFeeInput(prefillDraft.feeAmount > 0);
-      setOccurredAt(prefillDraft.occurredAt || Date.now());
+      setOccurredAt(prefillDraft.occurredAt || now);
       setReimbursable(false);
       setSelectedTagIds([]);
       setMerchant(prefillDraft.merchant || '');
@@ -248,7 +273,7 @@ export function RecordTransactionModal({
       setToAccountId(secondAccId);
       setFeeInput('');
       setShowFeeInput(false);
-      setOccurredAt(initialOccurredAt ?? Date.now());
+      setOccurredAt(initialOccurredAt ?? now);
       setReimbursable(false);
       setSelectedTagIds([]);
       setMerchant('');
@@ -260,7 +285,7 @@ export function RecordTransactionModal({
       setSelectedPrimaryCatId(firstExp?.id ?? null);
       setSelectedCategoryId(firstExp?.id ?? null);
     }
-  }, [visible, editingTransaction, prefillDraft, initialOccurredAt, initialAccountId]);
+  }
 
   // 切换支出 / 收入 / 转账 Tab
   const handleSwitchTab = (nextTab: RecordTabType) => {

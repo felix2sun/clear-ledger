@@ -1,6 +1,20 @@
 export const DEFAULT_LEDGER_ID = 'ledger_default';
 /** 特殊视图标识：在明细与统计页查看所有账本汇总 */
 export const ALL_LEDGERS_VIEW_ID = 'ALL_LEDGERS';
+/** 未登录（离线）状态下所有实体的归属人 ID；登录认领后被替换为真实 userId */
+export const LOCAL_OWNER_ID = 'local';
+
+export type LedgerMemberRole = 'owner' | 'editor' | 'viewer';
+
+/** 共享账本成员（按需同步，用于展示成员列表与筛选记账人） */
+export interface LedgerMember {
+  ledgerId: string;
+  userId: string;
+  role: LedgerMemberRole;
+  displayName: string;
+  email?: string;
+  joinedAt: number;
+}
 
 export interface LedgerBook {
   id: string;
@@ -12,6 +26,12 @@ export interface LedgerBook {
   sortOrder: number;
   createdAt: number;
   updatedAt: number;
+  /** 账本拥有者 userId（离线未登录为 'local'） */
+  ownerId?: string;
+  /** 是否为共享账本（成员数 > 1 或明确开启共享） */
+  isShared?: boolean;
+  /** 当前用户在共享账本中的角色（个人账本默认为 'owner'） */
+  myRole?: LedgerMemberRole;
 }
 
 export interface BudgetRule {
@@ -23,6 +43,7 @@ export interface BudgetRule {
   /** 月度预算上限（单位：分，> 0） */
   monthlyLimit: number;
   updatedAt: number;
+  ownerId?: string;
 }
 
 export type RecurringFrequency = 'daily' | 'weekly' | 'monthly' | 'yearly';
@@ -46,6 +67,7 @@ export interface RecurringRule {
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
+  ownerId?: string;
 }
 
 export type AccountKind = 'asset' | 'liability';
@@ -99,6 +121,8 @@ export interface Account {
   sortOrder: number;
   createdAt: number;
   updatedAt: number;
+  /** 账户归属人 userId（离线为 'local'，登录后为 userId）；云端按 (ownerId, id) 隔离 */
+  ownerId?: string;
 }
 
 /** expense 支出 / income 收入 / transfer 转账分类（仅用于标记转账用途，不计入收支统计） */
@@ -120,6 +144,7 @@ export interface Category {
   sortOrder: number;
   createdAt: number;
   updatedAt: number;
+  ownerId?: string;
 }
 
 export interface Tag {
@@ -129,6 +154,7 @@ export interface Tag {
   isArchived: boolean;
   createdAt: number;
   updatedAt: number;
+  ownerId?: string;
 }
 
 export interface Merchant {
@@ -137,6 +163,7 @@ export interface Merchant {
   isArchived: boolean;
   createdAt: number;
   updatedAt: number;
+  ownerId?: string;
 }
 
 export type TransactionType =
@@ -182,6 +209,18 @@ export interface Transaction {
   tagIds: string[];
   /** 外部单号或幂等防重指纹（用于微信/支付宝 CSV 导入去重及周期记账防重复生成） */
   externalRef?: string | null;
+  /** 该笔流水的账户归属人（离线为 'local'，登录后为 userId）；用于余额重算隔离 */
+  ownerId?: string;
+  /** 记账人 userId（通常等于 ownerId） */
+  createdBy?: string;
+  /** 记账人昵称快照（用于共享账本快速展示，免联表） */
+  createdByName?: string;
+  /** 账户名称快照（如「微信零钱」，当共享账本其他成员查看且本地无该账户时用于只读展示） */
+  accountLabel?: string;
+  /** 转入账户名称快照（转账场景兜底展示） */
+  toAccountLabel?: string;
+  /** 分类显示路径快照（如「餐饮 · 午餐」，当对方使用自定义分类时兜底展示） */
+  categoryLabel?: string;
   createdAt: number;
   updatedAt: number;
 }
@@ -190,6 +229,10 @@ export interface ReimbursementItem {
   settlementTransactionId: string;
   expenseTransactionId: string;
   allocatedAmount: number;
+  /** 以下为 V2 关系表同步所需的归属与版本信息（旧数据缺省） */
+  ledgerId?: string;
+  ownerId?: string;
+  updatedAt?: number;
 }
 
 export interface CloudOcrConfig {
@@ -213,7 +256,9 @@ export type TombstoneCollection =
   | 'categories'
   | 'tags'
   | 'merchants'
-  | 'transactions';
+  | 'transactions'
+  /** 报销明细以 `settlementTransactionId:expenseTransactionId` 为键 */
+  | 'reimbursementItems';
 
 /** 记录「集合 ➔ 实体 ID ➔ 删除时间戳」，用于多端合并时保证离线删除不被旧数据复活 */
 export type SyncTombstones = Partial<Record<TombstoneCollection, Record<string, number>>>;
@@ -234,6 +279,8 @@ export interface LedgerSnapshot {
   merchants?: Merchant[];
   transactions: Transaction[];
   reimbursementItems: ReimbursementItem[];
+  /** 共享账本成员缓存（按需同步，用于展示成员列表与筛选记账人） */
+  ledgerMembers?: LedgerMember[];
   /** 硬删除记录（Tombstone），仅用于多端同步合并；旧数据缺省视为空 */
   tombstones?: SyncTombstones;
   /** 本地自学习的「商户名(小写) ➔ 分类 ID」映射，让离线识别越用越准 */
@@ -314,6 +361,8 @@ export interface UpdateTransactionInput {
   note?: string;
   tagIds?: string[];
   reimbursable?: boolean;
+  /** 操作人 userId（共享账本中修改他人记的流水时不允许更换账户） */
+  actorUserId?: string;
 }
 
 export interface MonthlySummary {
@@ -348,4 +397,6 @@ export interface TransactionFilter {
   tagId?: string | null;
   type?: TransactionType | 'all';
   keyword?: string;
+  /** 按记账人 userId 筛选（共享账本「仅看我 / 按成员」）；null / undefined 表示全部成员 */
+  createdBy?: string | null;
 }

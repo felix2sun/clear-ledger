@@ -11,7 +11,12 @@ import { MonthCalendar, DayTotal } from '../components/MonthCalendar';
 import { YearCalendar } from '../components/YearCalendar';
 import { DonutChart, DonutSlice, TrendBarChart, TrendMetricMode } from '../components/ReportCharts';
 import { COLORS } from '../constants/theme';
-import { getCategoryDisplayPath } from '../engine/ledgerEngine';
+import { getOtherCreatorName, getTransactionCreatorName, isOtherCreator } from '../engine/claimEngine';
+import { canUserEditTransaction, getLedgerMembers, isSharedLedger } from '../engine/ledgerAccess';
+import {
+  resolveTransactionAccountName,
+  resolveTransactionCategoryDisplay,
+} from '../engine/ledgerEngine';
 import {
   computeMerchantReport,
   computePeriodReport,
@@ -22,9 +27,11 @@ import {
   TagStatItem,
 } from '../engine/reportEngine';
 import { computeMonthlyBudgetOverview } from '../engine/v3Engine';
+import { useLedgerStore } from '../store/ledgerStore';
 import { DEFAULT_LEDGER_ID, LedgerSnapshot, Transaction } from '../types/ledger';
 import { formatDateTimeShort, getYearMonth, shiftMonth } from '../utils/date';
 import { formatCents } from '../utils/money';
+import { useNow } from '../hooks/useNow';
 
 export interface ReportsScreenProps {
   snapshot: LedgerSnapshot;
@@ -37,7 +44,7 @@ export function ReportsScreen({
   onEditTransaction,
   onOpenBudgetSetup,
 }: ReportsScreenProps) {
-  const nowYm = useMemo(() => getYearMonth(Date.now()), []);
+  const [nowYm] = useState(() => getYearMonth(Date.now()));
   const [periodMode, setPeriodMode] = useState<'month' | 'year'>('month');
   const [year, setYear] = useState(nowYm.year);
   const [month, setMonth] = useState(nowYm.month);
@@ -58,6 +65,14 @@ export function ReportsScreen({
   const [drillMerchantName, setDrillMerchantName] = useState<string | null>(null);
   const [merchantDrillSortBy, setMerchantDrillSortBy] = useState<'amount' | 'time'>('amount');
 
+  // 共享账本：按记账人筛选（null = 全部成员）；报表按筛选后的流水子集统计
+  const [filterCreatedBy, setFilterCreatedBy] = useState<string | null>(null);
+  const sync = useLedgerStore().sync;
+  /** 权限判断用的当前登录用户（未登录为 null） */
+  const currentUserId = sync.session?.userId ?? null;
+  /** 记账人展示用的「我」：退出登录后本地数据仍归上一位账号，避免把自己的流水显示成「👤 成员」 */
+  const selfUserId = sync.session?.userId ?? sync.lastOwnerUserId ?? null;
+
   // 一级分类下钻弹窗状态
   const [drillCatId, setDrillCatId] = useState<string | null>(null);
   const [drillSubFilter, setDrillSubFilter] = useState<string | null | 'ALL'>('ALL');
@@ -77,34 +92,64 @@ export function ReportsScreen({
 
   const activeLedgerId = snapshot.activeLedgerId ?? DEFAULT_LEDGER_ID;
 
+  // 共享账本的成员筛选：所有报表都基于筛选后的流水子集计算，账户余额不受影响
+  const reportSnapshot = useMemo(
+    () =>
+      filterCreatedBy
+        ? { ...snapshot, transactions: snapshot.transactions.filter((tx) => tx.createdBy === filterCreatedBy) }
+        : snapshot,
+    [snapshot, filterCreatedBy]
+  );
+  const creatorOptions = useMemo(() => {
+    const options = new Map<string, string>();
+    for (const m of getLedgerMembers(snapshot, activeLedgerId)) {
+      options.set(m.userId, m.displayName || '成员');
+    }
+    for (const tx of snapshot.transactions) {
+      // 未登录的本机记录（createdBy = local）与本人不算「他人」，不进筛选
+      if (tx.createdBy && isOtherCreator(tx.createdBy, selfUserId) && !options.has(tx.createdBy)) {
+        options.set(tx.createdBy, getTransactionCreatorName(tx, snapshot.ledgerMembers) || '成员');
+      }
+    }
+    return Array.from(options.entries())
+      .filter(([userId]) => userId !== selfUserId)
+      .map(([userId, name]) => ({ userId, name }));
+  }, [snapshot, activeLedgerId, selfUserId]);
+  const showCreatorFilter = creatorOptions.length > 0 || isSharedLedger(snapshot, activeLedgerId);
+  /** 他人记的流水显示记账人徽章；本人与本机记录不显示 */
+  const creatorBadgeOf = (tx: Transaction): string | null =>
+    getOtherCreatorName(tx, snapshot.ledgerMembers, selfUserId);
+
+  // 「当前时间」取自分钟级时钟（渲染期不能直接调用 Date.now()），跨分钟自动重算
+  const now = useNow();
   const report = useMemo(
-    () => computePeriodReport(snapshot, period, Date.now(), activeLedgerId),
-    [snapshot, period, activeLedgerId]
+    () => computePeriodReport(reportSnapshot, period, now, activeLedgerId),
+    [reportSnapshot, period, now, activeLedgerId]
   );
 
   const budgetOverview = useMemo(
-    () => computeMonthlyBudgetOverview(snapshot, year, month, activeLedgerId),
-    [snapshot, year, month, activeLedgerId]
+    () => computeMonthlyBudgetOverview(reportSnapshot, year, month, activeLedgerId),
+    [reportSnapshot, year, month, activeLedgerId]
   );
 
   const tagStats = useMemo(
     () =>
       computeTagSpecialReport(
-        snapshot,
+        reportSnapshot,
         tagScope === 'all_time' ? null : period,
         activeLedgerId
       ),
-    [snapshot, tagScope, period, activeLedgerId]
+    [reportSnapshot, tagScope, period, activeLedgerId]
   );
 
   const merchantStats: MerchantStatItem[] = useMemo(
     () =>
       computeMerchantReport(
-        snapshot,
+        reportSnapshot,
         merchantScope === 'all_time' ? null : period,
         activeLedgerId
       ),
-    [snapshot, merchantScope, period, activeLedgerId]
+    [reportSnapshot, merchantScope, period, activeLedgerId]
   );
 
   const drillMerchant: MerchantStatItem | null = useMemo(
@@ -321,6 +366,54 @@ export function ReportsScreen({
               </Pressable>
             </View>
           </View>
+
+          {showCreatorFilter && (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.creatorChipsRow}
+            >
+              <Pressable
+                style={[styles.creatorChip, !filterCreatedBy && styles.creatorChipActive]}
+                onPress={() => setFilterCreatedBy(null)}
+              >
+                <Text style={[styles.creatorChipText, !filterCreatedBy && styles.creatorChipTextActive]}>
+                  全部成员
+                </Text>
+              </Pressable>
+              {selfUserId && (
+                <Pressable
+                  style={[styles.creatorChip, filterCreatedBy === selfUserId && styles.creatorChipActive]}
+                  onPress={() => setFilterCreatedBy(selfUserId)}
+                >
+                  <Text
+                    style={[
+                      styles.creatorChipText,
+                      filterCreatedBy === selfUserId && styles.creatorChipTextActive,
+                    ]}
+                  >
+                    仅看我
+                  </Text>
+                </Pressable>
+              )}
+              {creatorOptions.map((creator) => (
+                <Pressable
+                  key={creator.userId}
+                  style={[styles.creatorChip, filterCreatedBy === creator.userId && styles.creatorChipActive]}
+                  onPress={() => setFilterCreatedBy(creator.userId)}
+                >
+                  <Text
+                    style={[
+                      styles.creatorChipText,
+                      filterCreatedBy === creator.userId && styles.creatorChipTextActive,
+                    ]}
+                  >
+                    👤 {creator.name}
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+          )}
 
           <View style={styles.kpiGrid}>
             <View style={styles.kpiBox}>
@@ -1244,11 +1337,15 @@ export function ReportsScreen({
                       </View>
 
                       {filteredEntries.map((entry, idx) => {
-                        const acc = snapshot.accounts.find(
-                          (a) => a.id === entry.transaction.accountId
+                        const accountName = resolveTransactionAccountName(
+                          snapshot,
+                          entry.transaction.accountId,
+                          entry.transaction.accountLabel
                         );
+                        const creator = creatorBadgeOf(entry.transaction);
                         const canEdit =
                           onEditTransaction &&
+                          canUserEditTransaction(snapshot, entry.transaction, currentUserId) &&
                           entry.transaction.type !== 'reimbursement_settle';
                         return (
                           <Pressable
@@ -1268,8 +1365,9 @@ export function ReportsScreen({
                                 {entry.displayLabel}
                                 {entry.transaction.note ? ` · ${entry.transaction.note}` : ''}
                               </Text>
-                              <Text style={styles.entryMeta}>
-                                {formatDateTimeShort(entry.occurredAt)} · {acc?.name ?? '账户'}
+                              <Text style={styles.entryMeta} numberOfLines={1}>
+                                {formatDateTimeShort(entry.occurredAt)} · {accountName}
+                                {creator ? ` · 👤 ${creator}` : ''}
                               </Text>
                             </View>
                             <Text
@@ -1401,13 +1499,17 @@ export function ReportsScreen({
                       </View>
 
                       {sortedTagEntries.map((item) => {
-                        const cat = getCategoryDisplayPath(
-                          snapshot.categories,
-                          item.transaction.categoryId
+                        const cat = resolveTransactionCategoryDisplay(
+                          snapshot,
+                          item.transaction.categoryId,
+                          item.transaction.categoryLabel
                         );
-                        const acc = snapshot.accounts.find(
-                          (a) => a.id === item.transaction.accountId
+                        const accountName = resolveTransactionAccountName(
+                          snapshot,
+                          item.transaction.accountId,
+                          item.transaction.accountLabel
                         );
+                        const creator = creatorBadgeOf(item.transaction);
                         return (
                           <View key={item.transaction.id} style={styles.entryRow}>
                             <Text style={styles.entryIcon}>{cat.icon}</Text>
@@ -1435,9 +1537,9 @@ export function ReportsScreen({
                                   </View>
                                 )}
                               </View>
-                              <Text style={styles.entryMeta}>
-                                {formatDateTimeShort(item.transaction.occurredAt)} ·{' '}
-                                {acc?.name ?? '账户'}
+                              <Text style={styles.entryMeta} numberOfLines={1}>
+                                {formatDateTimeShort(item.transaction.occurredAt)} · {accountName}
+                                {creator ? ` · 👤 ${creator}` : ''}
                               </Text>
                             </View>
                             <Text
@@ -1570,13 +1672,17 @@ export function ReportsScreen({
                       </View>
 
                       {sortedMerchantEntries.map((item) => {
-                        const acc = snapshot.accounts.find(
-                          (a) => a.id === item.transaction.accountId
+                        const accountName = resolveTransactionAccountName(
+                          snapshot,
+                          item.transaction.accountId,
+                          item.transaction.accountLabel
                         );
-                        const catInfo = getCategoryDisplayPath(
-                          snapshot.categories,
-                          item.transaction.categoryId
+                        const catInfo = resolveTransactionCategoryDisplay(
+                          snapshot,
+                          item.transaction.categoryId,
+                          item.transaction.categoryLabel
                         );
+                        const creator = creatorBadgeOf(item.transaction);
                         return (
                           <Pressable
                             key={item.transaction.id}
@@ -1611,9 +1717,9 @@ export function ReportsScreen({
                                   </View>
                                 )}
                               </View>
-                              <Text style={styles.entryMeta}>
-                                {formatDateTimeShort(item.transaction.occurredAt)} ·{' '}
-                                {acc?.name ?? '账户'}
+                              <Text style={styles.entryMeta} numberOfLines={1}>
+                                {formatDateTimeShort(item.transaction.occurredAt)} · {accountName}
+                                {creator ? ` · 👤 ${creator}` : ''}
                               </Text>
                             </View>
                             <Text
@@ -1735,6 +1841,30 @@ const styles = StyleSheet.create({
     color: COLORS.textPrimary,
     minWidth: 84,
     textAlign: 'center',
+  },
+  creatorChipsRow: {
+    gap: 6,
+    paddingVertical: 2,
+  },
+  creatorChip: {
+    backgroundColor: COLORS.bgCard,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+  },
+  creatorChipActive: {
+    backgroundColor: COLORS.primary,
+    borderColor: COLORS.primary,
+  },
+  creatorChipText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: COLORS.textSecondary,
+  },
+  creatorChipTextActive: {
+    color: COLORS.textInverse,
   },
   kpiGrid: {
     flexDirection: 'row',

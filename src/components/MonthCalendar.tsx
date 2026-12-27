@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { COLORS } from '../constants/theme';
+import { useNow } from '../hooks/useNow';
 import { getDateKey } from '../utils/date';
 import { formatCents } from '../utils/money';
 
@@ -48,7 +49,8 @@ function buildCells(year: number, month: number): Cell[] {
 
 export function MonthCalendar({ year, month, dayTotals, onSelectDay }: MonthCalendarProps) {
   const cells = useMemo(() => buildCells(year, month), [year, month]);
-  const todayKey = getDateKey(Date.now());
+  // 「今」高亮：读取分钟级时钟，跨天后自动刷新
+  const todayKey = getDateKey(useNow());
 
   const rows: Cell[][] = [];
   for (let i = 0; i < cells.length; i += 7) rows.push(cells.slice(i, i + 7));

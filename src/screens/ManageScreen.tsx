@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Modal,
   Platform,
@@ -57,13 +57,13 @@ export interface ManageScreenProps {
 
 export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
   const [section, setSection] = useState<ManageSectionKey>(initialSection ?? 'categories');
+  // 从其它入口再次进入管理页时按 initialSection 定位分区：在渲染期对比上一次的值直接套用
+  const [appliedSection, setAppliedSection] = useState(initialSection);
+  if (appliedSection !== initialSection) {
+    setAppliedSection(initialSection);
+    if (initialSection) setSection(initialSection);
+  }
   const [catType, setCatType] = useState<ManageCategoryTab>('expense');
-
-  useEffect(() => {
-    if (initialSection) {
-      setSection(initialSection);
-    }
-  }, [initialSection]);
 
   // 云端识图可选配置表单
   const [cloudEnabled, setCloudEnabled] = useState(
@@ -89,7 +89,10 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
   );
   const [testingCloudOcr, setTestingCloudOcr] = useState(false);
 
-  useEffect(() => {
+  // 已保存的云端识图配置变化时（保存 / 云同步合并）在渲染期回填表单，覆盖未保存的编辑
+  const [appliedCloudOcrConfig, setAppliedCloudOcrConfig] = useState(snapshot.cloudOcrConfig);
+  if (appliedCloudOcrConfig !== snapshot.cloudOcrConfig) {
+    setAppliedCloudOcrConfig(snapshot.cloudOcrConfig);
     if (snapshot.cloudOcrConfig) {
       setCloudEnabled(snapshot.cloudOcrConfig.enabled);
       setCloudBaseUrl(snapshot.cloudOcrConfig.baseUrl);
@@ -98,7 +101,7 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
       setCloudCustomPromptsMap(snapshot.cloudOcrConfig.customPromptsByModel ?? {});
       setCloudPromptInput(getEffectiveOcrPromptTemplate(snapshot.cloudOcrConfig).template);
     }
-  }, [snapshot.cloudOcrConfig]);
+  }
 
   const applyCloudPreset = (nextBaseUrl: string, nextModel: string) => {
     const nextProfile = resolveOcrPromptProfile(nextModel, nextBaseUrl);
@@ -195,7 +198,7 @@ export function ManageScreen({ snapshot, initialSection }: ManageScreenProps) {
     startPageY: number;
     centerX: number;
     centerY: number;
-    slots: Array<{ x: number; y: number; width: number; height: number } | null>;
+    slots: ({ x: number; y: number; width: number; height: number } | null)[];
   }>({ startPageX: 0, startPageY: 0, centerX: 0, centerY: 0, slots: [] });
   const primaryLayoutsRef = useRef<Record<string, { y: number; height: number }>>({});
   const subLayoutsRef = useRef<

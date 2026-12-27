@@ -11,10 +11,13 @@ import {
   CreateRefundInput,
   CreateTransferInput,
   DEFAULT_LEDGER_ID,
+  LedgerBook,
   LedgerSnapshot,
+  LOCAL_OWNER_ID,
   Merchant,
   MonthlySummary,
   NetWorthSummary,
+  ReimbursementItem,
   SettleReimbursementInput,
   SyncTombstones,
   Tag,
@@ -108,38 +111,82 @@ export function markTombstones(
   return next;
 }
 
+/** 报销明细没有单独 id，以 `核销单:垫付单` 作为 Tombstone 键，供关系表同步推送软删除 */
+export function reimbursementItemKey(item: Pick<ReimbursementItem, 'settlementTransactionId' | 'expenseTransactionId'>): string {
+  return `${item.settlementTransactionId}:${item.expenseTransactionId}`;
+}
+
+export function markReimbursementItemTombstones(
+  tombstones: SyncTombstones,
+  items: readonly ReimbursementItem[],
+  now: number = Date.now()
+): SyncTombstones {
+  const bucket = { ...(tombstones.reimbursementItems ?? {}) };
+  for (const item of items) {
+    const key = reimbursementItemKey(item);
+    if (!(bucket[key]! >= now)) bucket[key] = now;
+  }
+  return { ...tombstones, reimbursementItems: bucket };
+}
+
+/** 把 'local' 与空值归一化为 null，便于比较实体归属人 */
+export function normalizeOwnerId(ownerId: string | null | undefined): string | null {
+  return !ownerId || ownerId === LOCAL_OWNER_ID ? null : ownerId;
+}
+
+/**
+ * 流水是否应计入某账户（账户归属个人、流水归属账本）：
+ * 仅当流水的账户归属人为空/'local'（本人离线数据）或与账户归属人一致时才计入。
+ * 这样共享账本中伴侣用 TA 的「微信零钱」（seed id 同为 acc_wechat）记的账，不会扣减我的余额。
+ */
+export function transactionAffectsAccount(
+  tx: Transaction,
+  account: Pick<Account, 'ownerId'>
+): boolean {
+  const txOwner = normalizeOwnerId(tx.ownerId);
+  return txOwner === null || txOwner === normalizeOwnerId(account.ownerId);
+}
+
 /**
  * 根据账户 initialBalance 与全部交易流水，确定性地重算所有账户的 currentBalance。
  * 保证增、删、改、平账、导入备份在任何组合下绝不出现余额漂移。
+ * 余额隔离：他人（ownerId 与账户归属人不一致）的流水不计入本人账户余额。
  */
 export function recalculateAccounts(accounts: Account[], transactions: Transaction[]): Account[] {
   const deltaMap = new Map<string, number>();
+  const ownerById = new Map<string, string | undefined>();
+  for (const acc of accounts) {
+    ownerById.set(acc.id, acc.ownerId);
+  }
 
-  const addDelta = (accountId: string | null | undefined, delta: number) => {
+  const addDelta = (tx: Transaction, accountId: string | null | undefined, delta: number) => {
     if (!accountId || delta === 0) return;
+    // 账户不在本地（如对方私有账户）或归属人不一致时不计入
+    if (!ownerById.has(accountId)) return;
+    if (!transactionAffectsAccount(tx, { ownerId: ownerById.get(accountId) })) return;
     deltaMap.set(accountId, (deltaMap.get(accountId) ?? 0) + delta);
   };
 
   for (const tx of transactions) {
     switch (tx.type) {
       case 'expense':
-        addDelta(tx.accountId, -tx.amount);
+        addDelta(tx, tx.accountId, -tx.amount);
         break;
       case 'income':
-        addDelta(tx.accountId, tx.amount);
+        addDelta(tx, tx.accountId, tx.amount);
         break;
       case 'transfer':
-        addDelta(tx.accountId, -(tx.amount + tx.feeAmount));
-        addDelta(tx.toAccountId, tx.amount);
+        addDelta(tx, tx.accountId, -(tx.amount + tx.feeAmount));
+        addDelta(tx, tx.toAccountId, tx.amount);
         break;
       case 'refund':
-        addDelta(tx.accountId, tx.amount);
+        addDelta(tx, tx.accountId, tx.amount);
         break;
       case 'reimbursement_settle':
-        addDelta(tx.accountId, tx.amount);
+        addDelta(tx, tx.accountId, tx.amount);
         break;
       case 'balance_adjustment':
-        addDelta(tx.accountId, tx.amount);
+        addDelta(tx, tx.accountId, tx.amount);
         break;
     }
   }
@@ -148,6 +195,66 @@ export function recalculateAccounts(accounts: Account[], transactions: Transacti
     ...acc,
     currentBalance: acc.initialBalance + (deltaMap.get(acc.id) ?? 0),
   }));
+}
+
+/** 流水上的分类显示路径快照（如「餐饮 · 午餐」）；无分类或本地找不到分类时返回空串 */
+export function getTransactionCategorySnapshotLabel(
+  categories: Category[],
+  categoryId: string | null | undefined
+): string {
+  if (!categoryId) return '';
+  const cat = categories.find((c) => c.id === categoryId);
+  if (!cat) return '';
+  const parent = cat.parentId ? categories.find((c) => c.id === cat.parentId) : null;
+  return parent ? `${parent.name} · ${cat.name}` : cat.name;
+}
+
+/**
+ * 账户名称展示：本地有该账户用本地名；否则（共享账本中对方的私有账户）回退到流水上的账户名快照。
+ */
+export function resolveTransactionAccountName(
+  snapshot: Pick<LedgerSnapshot, 'accounts'>,
+  accountId: string | null | undefined,
+  fallbackLabel?: string
+): string {
+  if (!accountId) return fallbackLabel || '账户';
+  return snapshot.accounts.find((a) => a.id === accountId)?.name ?? fallbackLabel ?? '账户';
+}
+
+/**
+ * 分类展示：本地有该分类按本地分类树展示；否则回退到流水上的分类快照
+ * （共享账本中对方使用的自定义分类在本机不存在，只能只读展示快照文案）。
+ */
+export function resolveTransactionCategoryDisplay(
+  snapshot: Pick<LedgerSnapshot, 'categories'>,
+  categoryId: string | null | undefined,
+  fallbackLabel?: string
+): { primary: Category | null; secondary: Category | null; label: string; icon: string; color: string } {
+  const local = getCategoryDisplayPath(snapshot.categories, categoryId ?? null);
+  if (local.primary || local.secondary || !fallbackLabel) return local;
+  return { primary: null, secondary: null, label: fallbackLabel, icon: '📝', color: '#64748B' };
+}
+
+/**
+ * 为新流水生成归属人与展示快照：账户归属个人，记账人默认等于账户归属人
+ * （未登录时为 'local'，登录认领后由 store 替换为真实 userId 与昵称）。
+ */
+function buildTransactionAttribution(
+  snapshot: LedgerSnapshot,
+  account: Account,
+  options: { toAccountId?: string | null; categoryId?: string | null }
+): Pick<Transaction, 'ownerId' | 'createdBy' | 'accountLabel' | 'toAccountLabel' | 'categoryLabel'> {
+  const ownerId = account.ownerId ?? LOCAL_OWNER_ID;
+  const toAccount = options.toAccountId
+    ? snapshot.accounts.find((a) => a.id === options.toAccountId)
+    : undefined;
+  return {
+    ownerId,
+    createdBy: ownerId,
+    accountLabel: account.name,
+    toAccountLabel: toAccount?.name ?? '',
+    categoryLabel: getTransactionCategorySnapshotLabel(snapshot.categories, options.categoryId),
+  };
 }
 
 export function getRefundedAmountForExpense(snapshot: LedgerSnapshot, expenseId: string): number {
@@ -250,6 +357,7 @@ export function addAccount(
     sortOrder: maxOrder + 1,
     createdAt: now,
     updatedAt: now,
+    ownerId: LOCAL_OWNER_ID,
   };
   const accounts = recalculateAccounts([...snapshot.accounts, newAcc], snapshot.transactions);
   return {
@@ -330,7 +438,10 @@ export function deleteOrArchiveAccount(
   now: number = Date.now()
 ): LedgerSnapshot {
   const hasTx = snapshot.transactions.some(
-    (t) => t.accountId === accountId || t.toAccountId === accountId
+    (t) =>
+      (t.accountId === accountId || t.toAccountId === accountId) &&
+      // 共享账本中他人使用同名默认账户（如各自的 acc_wechat）记的账不应阻止删除本人账户
+      transactionAffectsAccount(t, { ownerId: snapshot.accounts.find((a) => a.id === accountId)?.ownerId })
   );
   if (hasTx) {
     // 已有流水的账户自动归档停用，保护历史账目闭合
@@ -384,6 +495,7 @@ export function adjustAccountBalance(
     occurredAt: input.occurredAt ?? now,
     note: input.note?.trim() || '余额调整（平账）',
     tagIds: [],
+    ...buildTransactionAttribution(snapshot, account, {}),
     createdAt: now,
     updatedAt: now,
   };
@@ -421,6 +533,7 @@ function ensureMerchantInList(
       isArchived: false,
       createdAt: now,
       updatedAt: now,
+      ownerId: LOCAL_OWNER_ID,
     },
   ];
 }
@@ -460,6 +573,7 @@ export function createExpenseOrIncome(
     note: input.note?.trim() ?? '',
     tagIds: input.tagIds ?? [],
     externalRef: input.externalRef ?? null,
+    ...buildTransactionAttribution(snapshot, account, { categoryId: category.id }),
     createdAt: now,
     updatedAt: now,
   };
@@ -513,6 +627,10 @@ export function createTransfer(
     note: input.note?.trim() ?? '',
     tagIds: input.tagIds ?? [],
     externalRef: input.externalRef ?? null,
+    ...buildTransactionAttribution(snapshot, fromAcc, {
+      toAccountId: toAcc.id,
+      categoryId: input.categoryId ?? null,
+    }),
     createdAt: now,
     updatedAt: now,
   };
@@ -570,6 +688,7 @@ export function createRefund(
     occurredAt: input.occurredAt,
     note: input.note?.trim() || '订单退款',
     tagIds: [...parent.tagIds],
+    ...buildTransactionAttribution(snapshot, refundAcc, { categoryId: parent.categoryId }),
     createdAt: now,
     updatedAt: now,
   };
@@ -600,7 +719,7 @@ export function settleReimbursements(
   }
 
   const uniqueIds = Array.from(new Set(input.expenseIds));
-  const allocations: Array<{ expenseId: string; amount: number }> = [];
+  const allocations: { expenseId: string; amount: number }[] = [];
 
   for (const expId of uniqueIds) {
     const exp = snapshot.transactions.find((t) => t.id === expId);
@@ -635,10 +754,12 @@ export function settleReimbursements(
     occurredAt: input.occurredAt,
     note: input.note?.trim() || `报销入账（共 ${allocations.length} 笔）`,
     tagIds: [],
+    ...buildTransactionAttribution(snapshot, receiveAcc, {}),
     createdAt: now,
     updatedAt: now,
   };
 
+  const settleLedgerId = getTransactionLedgerId(settleTx);
   const selectedSet = new Set(uniqueIds);
   const nextTransactions: Transaction[] = [
     settleTx,
@@ -655,6 +776,9 @@ export function settleReimbursements(
       settlementTransactionId: settleTx.id,
       expenseTransactionId: a.expenseId,
       allocatedAmount: a.amount,
+      ledgerId: settleLedgerId,
+      ownerId: settleTx.ownerId,
+      updatedAt: now,
     })),
   ];
 
@@ -718,6 +842,18 @@ export function updateTransaction(
     throw new Error('转出账户和转入账户不能相同');
   }
 
+  // 共享账本：修改他人记的流水时不允许更换账户，避免把对方的账算到自己账户头上
+  const existingOwner = normalizeOwnerId(existing.ownerId) ?? normalizeOwnerId(existing.createdBy);
+  const actorOwner = normalizeOwnerId(input.actorUserId);
+  if (
+    existingOwner &&
+    actorOwner &&
+    existingOwner !== actorOwner &&
+    nextAccountId !== existing.accountId
+  ) {
+    throw new Error('不能更改他人记录账单的账户');
+  }
+
   const nextFee =
     existing.type === 'transfer'
       ? Math.max(0, Math.trunc(input.feeAmount ?? existing.feeAmount))
@@ -731,6 +867,12 @@ export function updateTransaction(
           : 'none'
         : existing.reimbursableStatus
       : 'none';
+
+  // 账户 / 分类变化后刷新展示快照；未登录的离线流水在更换账户后跟随新账户的归属人
+  const nextAccount = snapshot.accounts.find((a) => a.id === nextAccountId);
+  const nextToAccount = nextToAccountId
+    ? snapshot.accounts.find((a) => a.id === nextToAccountId)
+    : undefined;
 
   const updated: Transaction = {
     ...existing,
@@ -747,6 +889,13 @@ export function updateTransaction(
     note: input.note !== undefined ? input.note.trim() : existing.note,
     tagIds: input.tagIds !== undefined ? input.tagIds : existing.tagIds,
     reimbursableStatus: nextReimbursableStatus,
+    ownerId: normalizeOwnerId(existing.ownerId) ? existing.ownerId : nextAccount?.ownerId ?? existing.ownerId,
+    accountLabel: nextAccount?.name ?? existing.accountLabel ?? '',
+    toAccountLabel: existing.type === 'transfer' ? nextToAccount?.name ?? existing.toAccountLabel ?? '' : '',
+    categoryLabel: getTransactionCategorySnapshotLabel(
+      snapshot.categories,
+      input.categoryId !== undefined ? input.categoryId : existing.categoryId
+    ),
     updatedAt: now,
   };
 
@@ -791,7 +940,11 @@ export function deleteTransaction(
     );
     return {
       ...snapshot,
-      tombstones: markTombstones(snapshot, 'transactions', [target.id], now),
+      tombstones: markReimbursementItemTombstones(
+        markTombstones(snapshot, 'transactions', [target.id], now),
+        relatedItems,
+        now
+      ),
       transactions: nextTransactions,
       reimbursementItems: nextReimbItems,
       accounts: recalculateAccounts(snapshot.accounts, nextTransactions),
@@ -879,6 +1032,7 @@ export function saveCategory(
     sortOrder: maxOrder + 1,
     createdAt: now,
     updatedAt: now,
+    ownerId: LOCAL_OWNER_ID,
   };
 
   return {
@@ -973,6 +1127,7 @@ export function saveTag(
     isArchived: false,
     createdAt: now,
     updatedAt: now,
+    ownerId: LOCAL_OWNER_ID,
   };
   return {
     ...snapshot,
@@ -1038,6 +1193,7 @@ export function saveMerchant(
         isArchived: false,
         createdAt: now,
         updatedAt: now,
+        ownerId: LOCAL_OWNER_ID,
       },
     ],
   };
@@ -1074,9 +1230,13 @@ export function computeNetWorthSummary(snapshot: LedgerSnapshot): NetWorthSummar
     }
   }
 
+  // 待报销垫付只统计本人账户上的支出（共享账本中他人的垫付不算作我的待报销）
   let pendingReimbursement = 0;
+  const accountsById = new Map(snapshot.accounts.map((acc) => [acc.id, acc]));
   for (const tx of snapshot.transactions) {
     if (tx.type === 'expense' && tx.reimbursableStatus === 'pending') {
+      const account = accountsById.get(tx.accountId);
+      if (!account || !transactionAffectsAccount(tx, account)) continue;
       const refunded = getRefundedAmountForExpense(snapshot, tx.id);
       pendingReimbursement += Math.max(0, tx.amount - refunded);
     }
@@ -1202,10 +1362,16 @@ export function queryFilteredTransactions(
 
   const kw = filter.keyword?.trim().toLowerCase() ?? '';
   const filterByLedger = Boolean(filter.ledgerId && filter.ledgerId !== ALL_LEDGERS_VIEW_ID);
+  const filterAccount = filter.accountId
+    ? snapshot.accounts.find((a) => a.id === filter.accountId)
+    : undefined;
 
   return snapshot.transactions
     .filter((tx) => {
       if (filterByLedger && getTransactionLedgerId(tx) !== filter.ledgerId) {
+        return false;
+      }
+      if (filter.createdBy && tx.createdBy !== filter.createdBy) {
         return false;
       }
       if (filter.year !== undefined && filter.month !== undefined) {
@@ -1215,6 +1381,10 @@ export function queryFilteredTransactions(
       }
       if (filter.accountId) {
         if (tx.accountId !== filter.accountId && tx.toAccountId !== filter.accountId) {
+          return false;
+        }
+        // 共享账本中他人使用同名默认账户记的账不属于本账户
+        if (filterAccount && !transactionAffectsAccount(tx, filterAccount)) {
           return false;
         }
       }
@@ -1307,12 +1477,15 @@ export function validateAndNormalizeBackup(rawJson: string): LedgerSnapshot {
     Array.isArray(parsed.ledgers) && parsed.ledgers.length > 0
       ? parsed.ledgers
       : buildDefaultLedgers();
+  // 已登录认领过的备份里默认账本 id 为 ledger_{userId}_default，缺失 ledgerId 的旧流水应归到备份自身的默认账本
+  const fallbackLedgerId =
+    ledgers.find((l: LedgerBook) => l.isDefault)?.id ?? ledgers[0]?.id ?? DEFAULT_LEDGER_ID;
 
   const snapshot: LedgerSnapshot = {
     version: Number(parsed.version) || 3,
     exportedAt: Number(parsed.exportedAt) || Date.now(),
     lastUsedAccountId: parsed.lastUsedAccountId ?? parsed.accounts[0]?.id ?? null,
-    activeLedgerId: parsed.activeLedgerId ?? DEFAULT_LEDGER_ID,
+    activeLedgerId: parsed.activeLedgerId ?? fallbackLedgerId,
     ledgers,
     budgets: Array.isArray(parsed.budgets) ? parsed.budgets : [],
     recurringRules: Array.isArray(parsed.recurringRules) ? parsed.recurringRules : [],
@@ -1322,10 +1495,11 @@ export function validateAndNormalizeBackup(rawJson: string): LedgerSnapshot {
     merchants: Array.isArray(parsed.merchants) ? parsed.merchants : [],
     transactions: parsed.transactions.map((t: Transaction) => ({
       ...t,
-      ledgerId: t.ledgerId || DEFAULT_LEDGER_ID,
+      ledgerId: t.ledgerId || fallbackLedgerId,
       merchant: t.merchant ?? '',
     })),
     reimbursementItems: Array.isArray(parsed.reimbursementItems) ? parsed.reimbursementItems : [],
+    ledgerMembers: Array.isArray(parsed.ledgerMembers) ? parsed.ledgerMembers : undefined,
     tombstones:
       parsed.tombstones && typeof parsed.tombstones === 'object' ? parsed.tombstones : {},
     accountTypes: Array.isArray(parsed.accountTypes) ? parsed.accountTypes : undefined,

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Animated, Modal, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import { COLORS } from '../constants/theme';
 
@@ -59,11 +59,15 @@ export function ToastBanner({
     text: string;
     type: 'info' | 'error' | 'success';
   } | null>(message ? { text: message, type } : null);
-  const anim = useRef(new Animated.Value(message ? 1 : 0)).current;
+  const [anim] = useState(() => new Animated.Value(message ? 1 : 0));
+
+  // 新消息到来时在渲染期直接切换文案；渐出期间保留旧文案，卸载由动画结束回调触发
+  if (message && (rendered?.text !== message || rendered?.type !== type)) {
+    setRendered({ text: message, type });
+  }
 
   useEffect(() => {
     if (message) {
-      setRendered({ text: message, type });
       anim.stopAnimation();
       Animated.timing(anim, {
         toValue: 1,

@@ -3,6 +3,7 @@ import { ActivityIndicator, Pressable, StyleSheet, Switch, Text, TextInput, View
 import { COLORS } from '../constants/theme';
 import { resolveSupabaseConfig } from '../sync/supabaseSync';
 import { ledgerActions, useLedgerStore } from '../store/ledgerStore';
+import { ConfirmDialog } from './ConfirmDialog';
 
 function formatSyncTime(ts: number | null): string {
   if (!ts) return '从未同步';
@@ -10,6 +11,8 @@ function formatSyncTime(ts: number | null): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
+
+type AuthMode = 'signin' | 'signup';
 
 /**
  * 云同步卡片（扁平紧凑风格）：Supabase 配置（可折叠）、邮箱登录/注册/退出、同步状态与「立即同步」。
@@ -23,6 +26,11 @@ export function CloudSyncCard({ onNotify }: { onNotify: (text: string, type?: 'i
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [authBusy, setAuthBusy] = useState(false);
+  /** 切换为另一个账号时等待用户确认（防止把 A 的账单认领进 B 的账号） */
+  const [pendingSwitchMode, setPendingSwitchMode] = useState<AuthMode | null>(null);
+  /** 我的昵称：展示在共享账本的记账人徽章与成员列表中 */
+  const [editingNickname, setEditingNickname] = useState(false);
+  const [nickInput, setNickInput] = useState(sync.displayName ?? '');
 
   const toggleConfigPanel = () => {
     setShowConfig((prev) => {
@@ -49,7 +57,20 @@ export function CloudSyncCard({ onNotify }: { onNotify: (text: string, type?: 'i
     onNotify('Supabase 配置已保存', 'success');
   };
 
-  const handleAuth = async (mode: 'signin' | 'signup') => {
+  /** 登录 / 注册成功：收起表单并立即同步一次，尽早完成本机与云端数据合并 */
+  const finishLogin = async (mode: AuthMode) => {
+    setPassword('');
+    setShowLogin(false);
+    onNotify(mode === 'signup' ? '注册成功，已登录' : '登录成功', 'success');
+    const syncRes = await ledgerActions.syncNow();
+    if (syncRes.ok) {
+      onNotify('云同步完成', 'success');
+    } else {
+      onNotify(syncRes.error, 'error');
+    }
+  };
+
+  const handleAuth = async (mode: AuthMode) => {
     if (!email.trim() || !password) {
       onNotify('请输入邮箱与密码', 'error');
       return;
@@ -61,22 +82,45 @@ export function CloudSyncCard({ onNotify }: { onNotify: (text: string, type?: 'i
           ? await ledgerActions.signUp(email, password)
           : await ledgerActions.signIn(email, password);
       if (!res.ok) {
+        if (res.needsAccountSwitch) {
+          setPendingSwitchMode(mode);
+          return;
+        }
         onNotify(res.error ?? '操作失败', 'error');
         return;
       }
-      setPassword('');
-      setShowLogin(false);
-      onNotify(mode === 'signup' ? '注册成功，已登录' : '登录成功', 'success');
-      // 登录后立即同步一次，尽早完成本机与云端数据合并
-      const syncRes = await ledgerActions.syncNow();
-      if (syncRes.ok) {
-        onNotify('云同步完成', 'success');
-      } else {
-        onNotify(syncRes.error, 'error');
-      }
+      await finishLogin(mode);
     } finally {
       setAuthBusy(false);
     }
+  };
+
+  const handleConfirmSwitch = async () => {
+    const mode = pendingSwitchMode ?? 'signin';
+    setPendingSwitchMode(null);
+    const res = await ledgerActions.confirmAccountSwitch();
+    if (!res.ok) {
+      onNotify(res.error ?? '切换账号失败', 'error');
+      return;
+    }
+    await finishLogin(mode);
+  };
+
+  const handleCancelSwitch = () => {
+    setPendingSwitchMode(null);
+    void ledgerActions.cancelAccountSwitch();
+    onNotify('已取消登录，本机数据保持不变', 'info');
+  };
+
+  const openNicknameEditor = () => {
+    setNickInput(sync.displayName ?? '');
+    setEditingNickname(true);
+  };
+
+  const handleSaveNickname = async () => {
+    await ledgerActions.setDisplayName(nickInput);
+    setEditingNickname(false);
+    onNotify('昵称已保存，将在下次同步后更新到共享账本', 'success');
   };
 
   const handleSignOut = async () => {
@@ -100,7 +144,7 @@ export function CloudSyncCard({ onNotify }: { onNotify: (text: string, type?: 'i
         <View style={styles.headerTextWrap}>
           <Text style={styles.title}>☁️ 云同步（Supabase）</Text>
           <Text style={styles.desc}>
-            登录同一账号即可在多台设备间同步账本；合并按「最后修改时间」为准，删除不会复活。
+            登录同一账号即可在多台设备间增量同步账本；合并按「最后修改时间」为准，删除不会复活。支持与伴侣共享账本，账户余额彼此隔离。
           </Text>
         </View>
         <Pressable style={styles.collapseBtn} onPress={toggleConfigPanel}>
@@ -151,9 +195,9 @@ export function CloudSyncCard({ onNotify }: { onNotify: (text: string, type?: 'i
               </Text>
             </View>
             <View style={styles.statusItem}>
-              <Text style={styles.statusLabel}>云端版本</Text>
+              <Text style={styles.statusLabel}>同步模式</Text>
               <Text style={styles.statusValue}>
-                {sync.lastSyncedRevision === null ? '—' : `v${sync.lastSyncedRevision}`}
+                {sync.syncProtocolVersion === 1 ? 'V1 整包' : 'V2 增量'}
               </Text>
             </View>
             <View style={styles.statusItem}>
@@ -172,6 +216,49 @@ export function CloudSyncCard({ onNotify }: { onNotify: (text: string, type?: 'i
               onValueChange={(v) => void ledgerActions.setAutoSyncOnLaunch(v)}
             />
           </View>
+
+          <View style={styles.switchRow}>
+            <View style={styles.switchTextWrap}>
+              <Text style={styles.switchLabel}>我的昵称</Text>
+              <Text style={styles.desc}>
+                {sync.displayName?.trim() ? `当前：${sync.displayName}` : '未设置'}
+                ，展示在共享账本的记账人徽章与成员列表中
+              </Text>
+            </View>
+            {!editingNickname && (
+              <Pressable style={styles.collapseBtn} onPress={openNicknameEditor}>
+                <Text style={styles.collapseText}>{sync.displayName?.trim() ? '修改' : '设置'}</Text>
+              </Pressable>
+            )}
+          </View>
+          {editingNickname && (
+            <View style={styles.configBox}>
+              <Text style={styles.fieldLabel}>昵称（最多 12 个字符）</Text>
+              <TextInput
+                style={styles.input}
+                value={nickInput}
+                onChangeText={(t) => setNickInput(t.slice(0, 12))}
+                placeholder="例如：小明"
+                placeholderTextColor={COLORS.textMuted}
+                maxLength={12}
+              />
+              <View style={styles.btnRow}>
+                <Pressable
+                  style={[styles.secondaryBtn, styles.btnFlex]}
+                  onPress={() => setEditingNickname(false)}
+                >
+                  <Text style={styles.secondaryBtnText}>取消</Text>
+                </Pressable>
+                <Pressable
+                  style={[styles.primaryBtn, styles.btnFlex, !nickInput.trim() && styles.btnDisabled]}
+                  disabled={!nickInput.trim()}
+                  onPress={() => void handleSaveNickname()}
+                >
+                  <Text style={styles.primaryBtnText}>保存昵称</Text>
+                </Pressable>
+              </View>
+            </View>
+          )}
 
           <View style={styles.btnRow}>
             <Pressable
@@ -248,6 +335,17 @@ export function CloudSyncCard({ onNotify }: { onNotify: (text: string, type?: 'i
           )}
         </>
       )}
+
+      <ConfirmDialog
+        visible={pendingSwitchMode !== null}
+        title="切换云同步账号"
+        message="本机账本数据已属于另一个账号。继续登录将清空本机旧账号缓存并拉取新账号数据（旧账号数据仍保留在其云端）。是否继续？"
+        confirmLabel="清空本机旧账号缓存并拉取新账号数据"
+        cancelLabel="取消登录"
+        destructive
+        onConfirm={() => void handleConfirmSwitch()}
+        onCancel={handleCancelSwitch}
+      />
     </View>
   );
 }

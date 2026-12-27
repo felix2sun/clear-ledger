@@ -4,6 +4,7 @@ import {
   BudgetRule,
   Category,
   LedgerBook,
+  LedgerMember,
   LedgerSnapshot,
   Merchant,
   RecurringRule,
@@ -13,7 +14,11 @@ import {
   TombstoneCollection,
   Transaction,
 } from '../types/ledger';
-import { markTombstones, recalculateAccounts } from './ledgerEngine';
+import {
+  markReimbursementItemTombstones,
+  markTombstones,
+  recalculateAccounts,
+} from './ledgerEngine';
 import { ensureV3Collections } from './v3Engine';
 
 /** 可同步到云端的业务数据：剥离设备本地配置（API Key、当前账本/账户）后的快照 */
@@ -79,6 +84,7 @@ function normalizeRemotePayload(remote: Partial<SyncableLedgerPayload> | null | 
       merchants: arr<Merchant>('merchants'),
       transactions: arr<Transaction>('transactions'),
       reimbursementItems: arr<ReimbursementItem>('reimbursementItems'),
+      ledgerMembers: arr<LedgerMember>('ledgerMembers'),
       merchantCategoryMap: isRecord(raw.merchantCategoryMap)
         ? (raw.merchantCategoryMap as Record<string, string>)
         : {},
@@ -143,45 +149,48 @@ export function mergeSnapshots(
   const { snapshot: rem, tombstones: remoteTombstones } = normalizeRemotePayload(remote);
   const tombstones = mergeTombstones(local.tombstones ?? {}, remoteTombstones);
 
-  const remoteByCollection: Record<TombstoneCollection, Timestamped[]> = {
-    ledgers: rem.ledgers,
-    budgets: rem.budgets,
-    recurringRules: rem.recurringRules,
-    accounts: rem.accounts,
-    categories: rem.categories,
-    tags: rem.tags,
-    merchants: rem.merchants,
-    transactions: rem.transactions,
-  };
-
   /** 合并单个集合并剔除已被 Tombstone 的实体 */
   const mergeCollection = <T extends Timestamped>(
     collection: TombstoneCollection,
-    localItems: readonly T[] | undefined
+    localItems: readonly T[] | undefined,
+    remoteItems: readonly T[]
   ): T[] => {
-    const merged = mergeEntityList<T>(localItems ?? [], remoteByCollection[collection] as T[]);
+    const merged = mergeEntityList<T>(localItems ?? [], remoteItems);
     return merged.filter((item) => !isTombstoned(tombstones, collection, item));
   };
 
-  const ledgers = mergeCollection<LedgerBook>('ledgers', local.ledgers);
-  const budgets = mergeCollection<BudgetRule>('budgets', local.budgets);
-  const recurringRules = mergeCollection<RecurringRule>('recurringRules', local.recurringRules);
-  const accounts = mergeCollection<Account>('accounts', local.accounts);
-  const categories = mergeCollection<Category>('categories', local.categories);
-  const tags = mergeCollection<Tag>('tags', local.tags);
-  const merchants = mergeCollection<Merchant>('merchants', local.merchants);
-  const transactions = mergeCollection<Transaction>('transactions', local.transactions);
+  const ledgers = mergeCollection<LedgerBook>('ledgers', local.ledgers, rem.ledgers);
+  const budgets = mergeCollection<BudgetRule>('budgets', local.budgets, rem.budgets);
+  const recurringRules = mergeCollection<RecurringRule>('recurringRules', local.recurringRules, rem.recurringRules);
+  const accounts = mergeCollection<Account>('accounts', local.accounts, rem.accounts);
+  const categories = mergeCollection<Category>('categories', local.categories, rem.categories);
+  const tags = mergeCollection<Tag>('tags', local.tags, rem.tags);
+  const merchants = mergeCollection<Merchant>('merchants', local.merchants, rem.merchants);
+  const transactions = mergeCollection<Transaction>('transactions', local.transactions, rem.transactions);
 
   // 报销明细：按「核销单:垫付单」键取并集（同键保留本地），并剔除引用了不存在/已删除流水的孤立项
   const txIds = new Set(transactions.map((t) => t.id));
   const reimbKey = (i: ReimbursementItem) => `${i.settlementTransactionId}:${i.expenseTransactionId}`;
+  const reimbTombstones = tombstones.reimbursementItems ?? {};
   const reimbMap = new Map<string, ReimbursementItem>();
   for (const item of [...rem.reimbursementItems, ...local.reimbursementItems]) {
     reimbMap.set(reimbKey(item), item);
   }
   const reimbursementItems = Array.from(reimbMap.values()).filter(
-    (i) => txIds.has(i.settlementTransactionId) && txIds.has(i.expenseTransactionId)
+    (i) =>
+      txIds.has(i.settlementTransactionId) &&
+      txIds.has(i.expenseTransactionId) &&
+      !(typeof reimbTombstones[reimbKey(i)] === 'number' && reimbTombstones[reimbKey(i)]! >= (i.updatedAt ?? 0))
   );
+
+  // 共享账本成员缓存：按「账本:用户」键取并集，保留 joinedAt 较新者
+  const memberKey = (m: LedgerMember) => `${m.ledgerId}:${m.userId}`;
+  const memberMap = new Map<string, LedgerMember>();
+  for (const m of [...local.ledgerMembers ?? [], ...rem.ledgerMembers]) {
+    const existing = memberMap.get(memberKey(m));
+    if (!existing || m.joinedAt >= existing.joinedAt) memberMap.set(memberKey(m), m);
+  }
+  const ledgerMembers = Array.from(memberMap.values());
 
   // 账户类型按 updatedAt LWW 合并；商户分类映射做并集（同 key 保留本地版本）
   const accountTypes = mergeEntityList<AccountTypeDef>(local.accountTypes ?? [], rem.accountTypes);
@@ -204,6 +213,7 @@ export function mergeSnapshots(
     merchants,
     transactions,
     reimbursementItems,
+    ledgerMembers,
     tombstones,
     merchantCategoryMap,
     accountTypes,
@@ -245,6 +255,18 @@ export function tombstoneReplacedEntities(
     const removed = before.filter((item) => !kept.has(item.id)).map((item) => item.id);
     if (removed.length === 0) continue;
     tombstones = markTombstones({ ...next, tombstones }, collection, removed, now);
+  }
+  // 报销明细没有 id，按「核销单:垫付单」键补 Tombstone
+  const keptReimbKeys = new Set(
+    (next.reimbursementItems ?? []).map(
+      (i) => `${i.settlementTransactionId}:${i.expenseTransactionId}`
+    )
+  );
+  const removedReimbItems = (previous.reimbursementItems ?? []).filter(
+    (i) => !keptReimbKeys.has(`${i.settlementTransactionId}:${i.expenseTransactionId}`)
+  );
+  if (removedReimbItems.length > 0) {
+    tombstones = markReimbursementItemTombstones(tombstones, removedReimbItems, now);
   }
   return tombstones === next.tombstones ? next : { ...next, tombstones };
 }

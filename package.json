@@ -28,7 +28,7 @@
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
     "eval:ocr": "node scripts/eval-ocr-apis.mjs",
-    "test": "tsc --ignoreConfig --outDir /tmp/jianzhang-test --module commonjs --moduleResolution bundler --target ES2022 --esModuleInterop --skipLibCheck --strict tests/node-test.d.ts tests/ledgerEngine.test.ts tests/receiptParser.test.ts tests/reportEngine.test.ts tests/v3Features.test.ts tests/syncEngine.test.ts && node --test /tmp/jianzhang-test/tests/ledgerEngine.test.js /tmp/jianzhang-test/tests/receiptParser.test.js /tmp/jianzhang-test/tests/reportEngine.test.js /tmp/jianzhang-test/tests/v3Features.test.js /tmp/jianzhang-test/tests/syncEngine.test.js",
+    "test": "tsc --ignoreConfig --outDir /tmp/jianzhang-test --module commonjs --moduleResolution bundler --target ES2022 --esModuleInterop --skipLibCheck --strict tests/node-test.d.ts tests/ledgerEngine.test.ts tests/receiptParser.test.ts tests/reportEngine.test.ts tests/v3Features.test.ts tests/syncEngine.test.ts tests/claimEngine.test.ts tests/relationalSync.test.ts && node --test /tmp/jianzhang-test/tests/ledgerEngine.test.js /tmp/jianzhang-test/tests/receiptParser.test.js /tmp/jianzhang-test/tests/reportEngine.test.js /tmp/jianzhang-test/tests/v3Features.test.js /tmp/jianzhang-test/tests/syncEngine.test.js /tmp/jianzhang-test/tests/claimEngine.test.js /tmp/jianzhang-test/tests/relationalSync.test.js",
     "lint": "expo lint"
   },
   "private": true

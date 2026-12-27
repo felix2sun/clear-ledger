@@ -20,6 +20,7 @@ import { LedgerSwitcherModal } from './src/components/LedgerSwitcherModal';
 import { RecordTransactionModal } from './src/components/RecordTransactionModal';
 import { ReimbursementModal } from './src/components/ReimbursementModal';
 import { COLORS } from './src/constants/theme';
+import { canUserEditTransaction } from './src/engine/ledgerAccess';
 import {
   pickAndRecognizeScreenshots,
   PickAndRecognizeResult,
@@ -57,11 +58,13 @@ const MemoManageScreen = React.memo(ManageScreen);
  * 切回该 Tab 时立刻同步最新 snapshot 做增量更新。
  */
 function useActiveSnapshot<T>(value: T, isActive: boolean): T {
-  const frozenRef = useRef<T>(value);
-  if (isActive) {
-    frozenRef.current = value;
+  // 激活时直接返回最新值并把「冻结值」同步为最新（渲染期按条件调整 state，React 会在提交前立即重渲染）；
+  // 隐藏时返回最后一次激活时的冻结值，避免隐藏页跟着重算。
+  const [frozen, setFrozen] = useState(value);
+  if (isActive && frozen !== value) {
+    setFrozen(value);
   }
-  return frozenRef.current;
+  return isActive ? value : frozen;
 }
 
 interface DockTabItemProps {
@@ -77,7 +80,7 @@ const DockTabItem = React.memo(function DockTabItem({
   active,
   onPress,
 }: DockTabItemProps) {
-  const scale = useRef(new Animated.Value(1)).current;
+  const [scale] = useState(() => new Animated.Value(1));
 
   const handlePressIn = () => {
     Animated.spring(scale, {
@@ -114,7 +117,8 @@ const DockTabItem = React.memo(function DockTabItem({
 
 function MainAppContent() {
   const insets = useSafeAreaInsets();
-  const { ready, snapshot, error, autoRecurringNotice } = useLedgerStore();
+  const { ready, snapshot, error, autoRecurringNotice, sync } = useLedgerStore();
+  const currentUserId = sync.session?.userId ?? null;
   const [activeTab, setActiveTab] = useState<MainTab>('transactions');
   const [mountedTabs, setMountedTabs] = useState<Record<MainTab, boolean>>({
     transactions: true,
@@ -147,10 +151,19 @@ function MainAppContent() {
   const [globalToast, setGlobalToast] = useState<string | null>(null);
   const [globalToastType, setGlobalToastType] = useState<'success' | 'error' | 'info'>('success');
 
+  const triggerGlobalToast = useCallback(
+    (msg: string, type: 'success' | 'error' | 'info' = 'success') => {
+      setGlobalToastType(type);
+      setGlobalToast(msg);
+      setTimeout(() => setGlobalToast(null), 2600);
+    },
+    []
+  );
+
   // 无缝开屏过渡动画：与原生冷启动白底+居中图标一致，数据就绪后轻微缩放并平滑淡出
   const [splashDone, setSplashDone] = useState(false);
-  const splashOpacity = useRef(new Animated.Value(1)).current;
-  const splashScale = useRef(new Animated.Value(1)).current;
+  const [splashOpacity] = useState(() => new Animated.Value(1));
+  const [splashScale] = useState(() => new Animated.Value(1));
 
   useEffect(() => {
     if (!ready || splashDone) return;
@@ -215,11 +228,19 @@ function MainAppContent() {
     setShowRecordModal(true);
   }, []);
 
-  const handleEditTransaction = useCallback((tx: Transaction) => {
-    setEditingTx(tx);
-    setPrefillDraft(null);
-    setShowRecordModal(true);
-  }, []);
+  const handleEditTransaction = useCallback(
+    (tx: Transaction) => {
+      // 共享账本中他人记的流水：只读成员 / 普通成员只能查看，不打开编辑弹窗
+      if (!canUserEditTransaction(snapshot, tx, currentUserId)) {
+        triggerGlobalToast('该账单由其他成员记录，你只能查看', 'info');
+        return;
+      }
+      setEditingTx(tx);
+      setPrefillDraft(null);
+      setShowRecordModal(true);
+    },
+    [snapshot, currentUserId, triggerGlobalToast]
+  );
 
   const handleOpenBudgetSetup = useCallback(() => {
     setShowBudgetSetup(true);
@@ -243,21 +264,12 @@ function MainAppContent() {
   const assetsSnapshot = useActiveSnapshot(snapshot, activeTab === 'assets');
   const manageSnapshot = useActiveSnapshot(snapshot, activeTab === 'manage');
 
+  // 周期账单补齐提示：直接由 store 状态驱动 Toast 渲染，到时后清理（不在 effect 里同步 setState）
   useEffect(() => {
-    if (autoRecurringNotice) {
-      triggerGlobalToast(autoRecurringNotice, 'info');
-      ledgerActions.clearAutoRecurringNotice();
-    }
+    if (!autoRecurringNotice) return;
+    const timer = setTimeout(() => ledgerActions.clearAutoRecurringNotice(), 2600);
+    return () => clearTimeout(timer);
   }, [autoRecurringNotice]);
-
-  const triggerGlobalToast = (
-    msg: string,
-    type: 'success' | 'error' | 'info' = 'success'
-  ) => {
-    setGlobalToastType(type);
-    setGlobalToast(msg);
-    setTimeout(() => setGlobalToast(null), 2600);
-  };
 
   const handleCancelScreenshotOcr = () => {
     ocrAbortRef.current?.abort();
@@ -519,6 +531,9 @@ function MainAppContent() {
 
         {error && <ToastBanner message={error} type="error" />}
         {globalToast && <ToastBanner message={globalToast} type={globalToastType} />}
+        {!globalToast && autoRecurringNotice && (
+          <ToastBanner message={autoRecurringNotice} type="info" />
+        )}
 
         {/* 主页面切换区：常驻保活 + 隐藏切换，避免每次切 Tab 重建整棵视图树造成停顿 */}
         <View style={styles.body}>

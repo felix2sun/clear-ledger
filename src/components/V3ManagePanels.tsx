@@ -78,7 +78,7 @@ export function RecurringManagePanel({
   const [accountId, setAccountId] = useState('');
   const [toAccountId, setToAccountId] = useState('');
   const [categoryId, setCategoryId] = useState<string | null>(null);
-  const [nextRunAt, setNextRunAt] = useState<number>(Date.now());
+  const [nextRunAt, setNextRunAt] = useState<number>(() => Date.now());
   const [showTimePicker, setShowTimePicker] = useState(false);
   const [note, setNote] = useState('');
 

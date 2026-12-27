@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Animated,
   Easing,
@@ -52,13 +52,17 @@ export function QuickModal({
   children,
 }: QuickModalProps) {
   const [mounted, setMounted] = useState(visible);
-  const progress = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const [progress] = useState(() => new Animated.Value(visible ? 1 : 0));
   const kb = useModalKeyboardPadding(visible && !inline);
+
+  // 打开时在渲染期直接挂载（渐出结束后的卸载仍由动画回调触发），effect 只负责驱动动画
+  if (visible && !mounted) {
+    setMounted(true);
+  }
 
   useEffect(() => {
     if (!inline) return;
     if (visible) {
-      setMounted(true);
       progress.stopAnimation();
       Animated.timing(progress, {
         toValue: 1,

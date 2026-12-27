@@ -87,7 +87,13 @@ export function AssetsScreen({
 
   const [showHidden, setShowHidden] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
+  // 账户大类折叠/展开状态（默认折叠，点击大类后展开其下的二级账户）
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const kb = useModalKeyboardPadding(showFormModal || showAdjustModal);
+
+  const toggleGroupExpand = (groupKey: string) => {
+    setExpandedGroups((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  };
   const [confirmDeleteAcc, setConfirmDeleteAcc] = useState<Account | null>(null);
   const [toastMsg, setToastMsg] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(null);
 
@@ -97,6 +103,41 @@ export function AssetsScreen({
   };
 
   const accountTypes = useMemo(() => getAccountTypes(snapshot), [snapshot]);
+
+  const buildSubTypeGroups = (accounts: Account[], kind: AccountKind) => {
+    const bySubType = new Map<string, Account[]>();
+    for (const acc of accounts) {
+      const list = bySubType.get(acc.subType);
+      if (list) list.push(acc);
+      else bySubType.set(acc.subType, [acc]);
+    }
+    const orderIndex = new Map(accountTypes.map((t, idx) => [t.id, idx]));
+    return Array.from(bySubType.entries())
+      .sort(([a], [b]) => (orderIndex.get(a) ?? 999) - (orderIndex.get(b) ?? 999))
+      .map(([subType, list]) => {
+        const meta = getAccountTypeMeta(accountTypes, subType);
+        const totalBalance = list.reduce((sum, acc) => sum + acc.currentBalance, 0);
+        return {
+          key: `${kind}:${subType}`,
+          subType,
+          kind,
+          name: meta.name,
+          icon: meta.icon,
+          color: meta.color,
+          accounts: list,
+          totalBalance,
+        };
+      });
+  };
+
+  const assetGroups = useMemo(
+    () => buildSubTypeGroups(assetAccounts, 'asset'),
+    [assetAccounts, accountTypes]
+  );
+  const liabilityGroups = useMemo(
+    () => buildSubTypeGroups(liabilityAccounts, 'liability'),
+    [liabilityAccounts, accountTypes]
+  );
   const pickDefaultSubType = (kind: AccountKind): string => {
     const preferred = kind === 'asset' ? 'debit_card' : 'credit_card';
     const ofKind = accountTypes.filter((t) => t.kind === kind);
@@ -202,6 +243,7 @@ export function AssetsScreen({
           billingDay,
           repaymentDay,
         });
+        setExpandedGroups((prev) => ({ ...prev, [`${formKind}:${formSubType}`]: true }));
         showToast('新账户已创建', 'success');
       }
       setShowFormModal(false);
@@ -240,7 +282,7 @@ export function AssetsScreen({
     }
   };
 
-  const renderAccountRow = (acc: Account) => {
+  const renderAccountRow = (acc: Account, nested: boolean = false) => {
     const isLiability = acc.kind === 'liability';
     const bal = acc.currentBalance;
 
@@ -262,17 +304,35 @@ export function AssetsScreen({
       balanceColor = bal < 0 ? COLORS.income : COLORS.textPrimary;
     }
 
+    const subInfo = [
+      !nested ? getAccountTypeMeta(accountTypes, acc.subType).name : null,
+      acc.kind === 'liability' && acc.billingDay ? `账单日 ${acc.billingDay}日` : null,
+      acc.kind === 'liability' && acc.repaymentDay ? `还款日 ${acc.repaymentDay}日` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
     return (
       <Pressable
         key={acc.id}
-        style={({ pressed }) => [styles.accountRow, pressed && { backgroundColor: '#F8FAFC' }]}
+        style={({ pressed }) => [
+          styles.accountRow,
+          nested && styles.nestedAccountRow,
+          pressed && { backgroundColor: '#F1F5F9' },
+        ]}
         onPress={() => {
           setSelectedAccount(acc);
           setShowActionSheet(true);
         }}
       >
-        <View style={[styles.accountIconBox, { backgroundColor: `${acc.color}15` }]}>
-          <Text style={styles.accountIcon}>{acc.icon}</Text>
+        <View
+          style={[
+            styles.accountIconBox,
+            nested && styles.nestedAccountIconBox,
+            { backgroundColor: `${acc.color}15` },
+          ]}
+        >
+          <Text style={[styles.accountIcon, nested && styles.nestedAccountIcon]}>{acc.icon}</Text>
         </View>
         <View style={styles.accountMeta}>
           <View style={styles.accountTitleRow}>
@@ -288,21 +348,70 @@ export function AssetsScreen({
               </View>
             )}
           </View>
-          <Text style={styles.accountSubLabel} numberOfLines={1}>
-            {[
-              getAccountTypeMeta(accountTypes, acc.subType).name,
-              acc.kind === 'liability' && acc.billingDay ? `账单日 ${acc.billingDay}日` : null,
-              acc.kind === 'liability' && acc.repaymentDay ? `还款日 ${acc.repaymentDay}日` : null,
-            ]
-              .filter(Boolean)
-              .join(' · ')}
-          </Text>
+          {subInfo ? (
+            <Text style={styles.accountSubLabel} numberOfLines={1}>
+              {subInfo}
+            </Text>
+          ) : null}
         </View>
         <View style={styles.accountRight}>
           <Text style={[styles.accountBalance, { color: balanceColor }]}>{balanceLabel}</Text>
           <Text style={styles.chevron}>›</Text>
         </View>
       </Pressable>
+    );
+  };
+
+  const renderAccountGroup = (group: ReturnType<typeof buildSubTypeGroups>[number]) => {
+    const isExpanded = Boolean(expandedGroups[group.key]);
+    const isLiability = group.kind === 'liability';
+    const bal = group.totalBalance;
+
+    let totalLabel = '';
+    let totalColor = COLORS.textPrimary;
+    if (isLiability) {
+      if (bal < 0) {
+        totalLabel = `欠款 ¥${formatCents(Math.abs(bal))}`;
+        totalColor = COLORS.income;
+      } else if (bal === 0) {
+        totalLabel = '无欠款';
+        totalColor = COLORS.textMuted;
+      } else {
+        totalLabel = `溢缴 ¥${formatCents(bal)}`;
+        totalColor = COLORS.expense;
+      }
+    } else {
+      totalLabel = formatCents(bal, { showSymbol: true });
+      totalColor = bal < 0 ? COLORS.income : COLORS.textPrimary;
+    }
+
+    return (
+      <View key={group.key} style={styles.groupBlock}>
+        <Pressable
+          style={({ pressed }) => [styles.groupHeaderRow, pressed && { backgroundColor: '#F8FAFC' }]}
+          onPress={() => toggleGroupExpand(group.key)}
+        >
+          <Text style={styles.groupChevron}>{isExpanded ? '▾' : '▸'}</Text>
+          <View style={[styles.accountIconBox, { backgroundColor: `${group.color}15` }]}>
+            <Text style={styles.accountIcon}>{group.icon}</Text>
+          </View>
+          <View style={styles.accountMeta}>
+            <View style={styles.accountTitleRow}>
+              <Text style={styles.accountName}>{group.name}</Text>
+              <Text style={styles.groupCountBadge}>{group.accounts.length}</Text>
+            </View>
+          </View>
+          <View style={styles.accountRight}>
+            <Text style={[styles.accountBalance, { color: totalColor }]}>{totalLabel}</Text>
+          </View>
+        </Pressable>
+
+        {isExpanded && (
+          <View style={styles.groupChildrenWrap}>
+            {group.accounts.map((acc) => renderAccountRow(acc, true))}
+          </View>
+        )}
+      </View>
     );
   };
 
@@ -359,7 +468,7 @@ export function AssetsScreen({
           </View>
         </Pressable>
 
-        {/* 资产账户分组 */}
+        {/* 资产账户分组（按账户大类折叠展示，点击大类展开二级账户） */}
         <View style={styles.sectionCard}>
           <View style={styles.sectionHeader}>
             <Text style={styles.sectionTitle}>资产账户</Text>
@@ -367,14 +476,14 @@ export function AssetsScreen({
               <Text style={styles.sectionAction}>+ 添加资产</Text>
             </Pressable>
           </View>
-          {assetAccounts.length === 0 ? (
+          {assetGroups.length === 0 ? (
             <Text style={styles.emptyHint}>暂无资产账户</Text>
           ) : (
-            assetAccounts.map(renderAccountRow)
+            assetGroups.map(renderAccountGroup)
           )}
         </View>
 
-        {/* 负债/信用账户分组 */}
+        {/* 负债/信用账户分组（按账户大类折叠展示，点击大类展开二级账户） */}
         <View style={styles.sectionCard}>
           <View style={styles.sectionHeader}>
             <Text style={styles.sectionTitle}>信用 / 负债账户</Text>
@@ -382,10 +491,10 @@ export function AssetsScreen({
               <Text style={styles.sectionAction}>+ 添加负债</Text>
             </Pressable>
           </View>
-          {liabilityAccounts.length === 0 ? (
+          {liabilityGroups.length === 0 ? (
             <Text style={styles.emptyHint}>暂无信用/负债账户</Text>
           ) : (
-            liabilityAccounts.map(renderAccountRow)
+            liabilityGroups.map(renderAccountGroup)
           )}
         </View>
 
@@ -402,7 +511,7 @@ export function AssetsScreen({
             </Pressable>
             {showHidden && (
               <View style={styles.sectionCard}>
-                {hiddenAccounts.map(renderAccountRow)}
+                {hiddenAccounts.map((acc) => renderAccountRow(acc))}
               </View>
             )}
           </View>
@@ -967,6 +1076,40 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 9,
   },
+  groupBlock: {
+    borderTopWidth: 1,
+    borderTopColor: COLORS.divider,
+  },
+  groupHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+  },
+  groupChevron: {
+    fontSize: 13,
+    color: COLORS.textMuted,
+    width: 16,
+    textAlign: 'center',
+    marginRight: 4,
+  },
+  groupCountBadge: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: COLORS.textMuted,
+    backgroundColor: COLORS.bgMuted,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 6,
+    overflow: 'hidden',
+  },
+  groupChildrenWrap: {
+    marginHorizontal: 10,
+    marginBottom: 8,
+    backgroundColor: COLORS.bgMuted,
+    borderRadius: 10,
+    overflow: 'hidden',
+  },
   accountRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -974,6 +1117,11 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderTopWidth: 1,
     borderTopColor: COLORS.divider,
+  },
+  nestedAccountRow: {
+    paddingLeft: 12,
+    paddingRight: 10,
+    paddingVertical: 8,
   },
   accountIconBox: {
     width: 40,
@@ -983,8 +1131,16 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginRight: 8,
   },
+  nestedAccountIconBox: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+  },
   accountIcon: {
     fontSize: 20,
+  },
+  nestedAccountIcon: {
+    fontSize: 17,
   },
   accountMeta: {
     flex: 1,

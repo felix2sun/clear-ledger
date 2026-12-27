@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
+  ActivityIndicator,
   Modal,
   Pressable,
   ScrollView,
@@ -10,7 +11,8 @@ import {
 } from 'react-native';
 import { COLORS, PRESET_LEDGER_ICONS, PRESET_TAG_COLORS } from '../constants/theme';
 import { getTransactionLedgerId } from '../engine/ledgerEngine';
-import { ledgerActions } from '../store/ledgerStore';
+import { isSharedLedger } from '../engine/ledgerAccess';
+import { ledgerActions, useLedgerStore } from '../store/ledgerStore';
 import {
   ALL_LEDGERS_VIEW_ID,
   DEFAULT_LEDGER_ID,
@@ -19,6 +21,7 @@ import {
 } from '../types/ledger';
 import { AutoFocusTextInput, useModalKeyboardPadding } from './AutoFocusTextInput';
 import { ConfirmDialog, ToastBanner } from './ConfirmDialog';
+import { SharedLedgerPanel } from './SharedLedgerPanel';
 
 export interface LedgerSwitcherModalProps {
   visible: boolean;
@@ -39,6 +42,12 @@ export function LedgerSwitcherModal({
   );
 
   const currentActiveId = snapshot.activeLedgerId ?? DEFAULT_LEDGER_ID;
+  // 共享账本需要登录态：未登录时不展示共享 / 加入入口
+  const { sync } = useLedgerStore();
+  const currentUserId = sync.session?.userId ?? null;
+  const loggedIn = currentUserId !== null;
+  // 退出登录后本地数据仍归上一位账号：成员面板按其判断「我是谁」（共享操作仍需登录态，由 store 拦截）
+  const selfUserId = currentUserId ?? sync.lastOwnerUserId ?? null;
 
   // 每个账本的累计笔数小提示
   const txCountByLedger = useMemo(() => {
@@ -59,16 +68,25 @@ export function LedgerSwitcherModal({
   const [toast, setToast] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(
     null
   );
+  // 共享 / 成员面板与「加入共享账本」表单
+  const [sharingBook, setSharingBook] = useState<LedgerBook | null>(null);
+  const [showJoin, setShowJoin] = useState(false);
+  const [joinCode, setJoinCode] = useState('');
+  const [joinNickname, setJoinNickname] = useState(sync.displayName ?? '');
+  const [joining, setJoining] = useState(false);
   const kb = useModalKeyboardPadding(visible);
 
-  useEffect(() => {
-    if (!visible) {
-      setShowForm(false);
-      setEditingBook(null);
-      setConfirmDeleteBook(null);
-      setToast(null);
-    }
-  }, [visible]);
+  /** 关闭抽屉并重置全部临时状态（所有关闭路径统一走这里，避免在 effect 里重置状态） */
+  const resetAndClose = () => {
+    setShowForm(false);
+    setEditingBook(null);
+    setConfirmDeleteBook(null);
+    setSharingBook(null);
+    setShowJoin(false);
+    setJoinCode('');
+    setToast(null);
+    onClose();
+  };
 
   const showToast = (text: string, type: 'info' | 'error' | 'success' = 'info') => {
     setToast({ text, type });
@@ -91,6 +109,31 @@ export function LedgerSwitcherModal({
     setShowForm(true);
   };
 
+  const openSharing = (book: LedgerBook) => {
+    setJoinNickname(sync.displayName ?? '');
+    setSharingBook(book);
+  };
+
+  const handleJoin = async () => {
+    if (joinCode.trim().length < 4) {
+      showToast('请输入 6 位邀请码', 'error');
+      return;
+    }
+    setJoining(true);
+    try {
+      const res = await ledgerActions.joinSharedLedger(joinCode, joinNickname);
+      if (!res.ok) {
+        showToast(res.error || '加入失败', 'error');
+        return;
+      }
+      const joined = (snapshot.ledgers ?? []).find((l) => l.id === res.ledgerId);
+      onSwitched?.(`已加入共享账本「${joined?.name ?? ''}」`);
+      resetAndClose();
+    } finally {
+      setJoining(false);
+    }
+  };
+
   const handleSaveBook = () => {
     try {
       ledgerActions.saveLedgerBook({
@@ -102,7 +145,7 @@ export function LedgerSwitcherModal({
       setShowForm(false);
       if (!editingBook) {
         onSwitched?.(`已新建并切换至「${nameInput.trim()}」`);
-        onClose();
+        resetAndClose();
       } else {
         showToast('账本信息已更新', 'success');
       }
@@ -112,25 +155,42 @@ export function LedgerSwitcherModal({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={resetAndClose}>
       <View
         onLayout={kb.onLayout}
         style={[styles.backdrop, kb.paddingBottom > 0 && { paddingBottom: kb.paddingBottom }]}
       >
-        <Pressable style={styles.backdropTouch} onPress={onClose} />
+        <Pressable style={styles.backdropTouch} onPress={resetAndClose} />
         <View style={styles.sheet}>
           <View style={styles.header}>
             <View>
               <Text style={styles.title}>多账本切换与管理</Text>
               <Text style={styles.subtitle}>资产账户全局共享余额，流水、预算与报表按账本独立隔离</Text>
             </View>
-            <Pressable onPress={onClose}>
+            <Pressable onPress={resetAndClose}>
               <Text style={styles.closeText}>关闭</Text>
             </Pressable>
           </View>
 
           <ToastBanner message={toast?.text ?? null} type={toast?.type} />
 
+          {sharingBook ? (
+            <ScrollView
+              contentContainerStyle={styles.scrollContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+            >
+              {sharingBook && (
+                <SharedLedgerPanel
+                  snapshot={snapshot}
+                  ledger={sharingBook}
+                  currentUserId={selfUserId}
+                  onBack={() => setSharingBook(null)}
+                  onNotify={(text, type) => showToast(text, type ?? 'info')}
+                />
+              )}
+            </ScrollView>
+          ) : (
           <ScrollView
             contentContainerStyle={styles.scrollContent}
             keyboardShouldPersistTaps="handled"
@@ -145,7 +205,7 @@ export function LedgerSwitcherModal({
               onPress={() => {
                 ledgerActions.switchActiveLedger(ALL_LEDGERS_VIEW_ID);
                 onSwitched?.('已切换至「全部账本汇总」视图');
-                onClose();
+                resetAndClose();
               }}
             >
               <View style={[styles.iconBox, { backgroundColor: COLORS.accentSoft }]}>
@@ -173,7 +233,7 @@ export function LedgerSwitcherModal({
                   onPress={() => {
                     ledgerActions.switchActiveLedger(book.id);
                     onSwitched?.(`已切换至「${book.name}」`);
-                    onClose();
+                    resetAndClose();
                   }}
                 >
                   <View style={[styles.iconBox, { backgroundColor: `${book.color}18` }]}>
@@ -193,6 +253,17 @@ export function LedgerSwitcherModal({
 
                   <View style={styles.rowActions}>
                     {isCurrent && <Text style={styles.activeCheck}>当前 ✓</Text>}
+                    {(loggedIn || book.isShared) && (
+                      <Pressable
+                        hitSlop={6}
+                        style={styles.miniActionBtn}
+                        onPress={() => openSharing(book)}
+                      >
+                        <Text style={[styles.miniActionText, { color: COLORS.accent }]}>
+                          {isSharedLedger(snapshot, book.id) ? '👥 成员' : '👥 共享'}
+                        </Text>
+                      </Pressable>
+                    )}
                     <Pressable
                       hitSlop={6}
                       style={styles.miniActionBtn}
@@ -213,6 +284,56 @@ export function LedgerSwitcherModal({
                 </Pressable>
               );
             })}
+
+            {/* 加入共享账本（输入伴侣给的邀请码） */}
+            {loggedIn && !showJoin && (
+              <Pressable style={styles.joinBookBtn} onPress={() => setShowJoin(true)}>
+                <Text style={styles.joinBookBtnText}>👥 加入共享账本（输入邀请码）</Text>
+              </Pressable>
+            )}
+            {loggedIn && showJoin && (
+              <View style={styles.formCard}>
+                <Text style={styles.formTitle}>加入共享账本</Text>
+                <Text style={styles.fieldLabel}>邀请码（6 位字母数字）</Text>
+                <AutoFocusTextInput
+                  focusWhen={visible && showJoin}
+                  style={[styles.input, styles.joinCodeInput]}
+                  value={joinCode}
+                  onChangeText={(t) => setJoinCode(t.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12))}
+                  placeholder="例如 K8M3P9"
+                  placeholderTextColor={COLORS.textMuted}
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                />
+                <Text style={styles.fieldLabel}>我在账本中的昵称</Text>
+                <TextInput
+                  style={styles.input}
+                  value={joinNickname}
+                  onChangeText={setJoinNickname}
+                  placeholder="例如：小明"
+                  placeholderTextColor={COLORS.textMuted}
+                />
+                <View style={styles.formBtns}>
+                  <Pressable
+                    style={[styles.formBtn, { backgroundColor: COLORS.primarySoft }]}
+                    onPress={() => setShowJoin(false)}
+                  >
+                    <Text style={styles.cancelText}>取消</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[styles.formBtn, { backgroundColor: COLORS.primary }, joining && styles.btnDisabled]}
+                    disabled={joining}
+                    onPress={() => void handleJoin()}
+                  >
+                    {joining ? (
+                      <ActivityIndicator size="small" color={COLORS.textInverse} />
+                    ) : (
+                      <Text style={styles.saveText}>加入并同步</Text>
+                    )}
+                  </Pressable>
+                </View>
+              </View>
+            )}
 
             {/* 新建 / 编辑账本折叠表单 */}
             {!showForm ? (
@@ -278,6 +399,7 @@ export function LedgerSwitcherModal({
               </View>
             )}
           </ScrollView>
+          )}
 
           <ConfirmDialog
             visible={confirmDeleteBook !== null}
@@ -430,6 +552,25 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
     color: COLORS.textPrimary,
+  },
+  joinBookBtn: {
+    backgroundColor: COLORS.accentSoft,
+    borderRadius: 14,
+    paddingVertical: 12,
+    alignItems: 'center',
+  },
+  joinBookBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: COLORS.accent,
+  },
+  joinCodeInput: {
+    letterSpacing: 3,
+    fontSize: 18,
+    fontWeight: '800',
+  },
+  btnDisabled: {
+    opacity: 0.6,
   },
   formCard: {
     backgroundColor: COLORS.bgCard,

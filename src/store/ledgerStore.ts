@@ -5,6 +5,12 @@ import {
   exportTransactionsToCsv,
 } from '../csv/csvService';
 import {
+  attributeSnapshotChanges,
+  claimLocalSnapshotForUser,
+  resolveAccountSwitchDecision,
+  SyncActor,
+} from '../engine/claimEngine';
+import {
   addAccount,
   adjustAccountBalance,
   archiveOrDeleteCategory,
@@ -30,12 +36,7 @@ import {
   updateTransaction,
   validateAndNormalizeBackup,
 } from '../engine/ledgerEngine';
-import {
-  extractSyncPayload,
-  mergeSnapshots,
-  SyncableLedgerPayload,
-  tombstoneReplacedEntities,
-} from '../engine/syncEngine';
+import { tombstoneReplacedEntities } from '../engine/syncEngine';
 import {
   deleteAccountType,
   deleteOrArchiveLedgerBook,
@@ -52,16 +53,29 @@ import {
   toggleRecurringRule,
   upsertBudgetRule,
 } from '../engine/v3Engine';
+import { getLedgerAccess } from '../engine/ledgerAccess';
 import { normalizeMerchantKey, ParsedReceiptDraft } from '../ocr/receiptParser';
+import { RelationalRest, runRelationalSync } from '../sync/relationalSync';
+import {
+  createLedgerInvite as requestLedgerInvite,
+  joinLedgerByInvite as requestJoinLedger,
+  leaveSharedLedger as requestLeaveSharedLedger,
+  markLedgerSharedLocally,
+  removeLedgerMember as requestRemoveMember,
+  removeLedgerMemberLocally,
+  removeSharedLedgerLocally,
+  SharedLedgerRest,
+} from '../sync/sharedLedgerService';
 import { createSyncStateStorage } from '../sync/syncStorage';
 import {
+  createPostgRestClient,
   createSupabaseClient,
   isSessionExpiring,
   resolveSupabaseConfig,
   SupabaseConfig,
   SupabaseSyncError,
 } from '../sync/supabaseSync';
-import { EMPTY_SYNC_STATE, SyncResult, SyncState } from '../sync/types';
+import { EMPTY_SYNC_STATE, SyncResult, SyncSession, SyncState } from '../sync/types';
 import { createPlatformStorage } from '../storage/platformStorage';
 import {
   AdjustBalanceInput,
@@ -71,6 +85,7 @@ import {
   CreateRefundInput,
   CreateTransferInput,
   LedgerSnapshot,
+  LOCAL_OWNER_ID,
   SettleReimbursementInput,
   UpdateTransactionInput,
 } from '../types/ledger';
@@ -78,6 +93,13 @@ import {
 export interface AuthOutcome {
   ok: boolean;
   error?: string;
+  /** 本机已认领给另一个账号：需要用户确认「清空本机旧账号缓存并拉取新账号数据」后才能继续 */
+  needsAccountSwitch?: boolean;
+}
+
+/** 昵称缺省取邮箱 @ 前缀 */
+function defaultDisplayName(email: string): string {
+  return email.split('@')[0]?.trim() || '我';
 }
 
 export interface LedgerStoreState {
@@ -145,8 +167,22 @@ async function persistSnapshot(nextSnapshot: LedgerSnapshot) {
   }
 }
 
+/** 当前操作者：登录后为真实 userId；离线沿用上次认领账号；从未登录则为 'local' */
+function currentActor(): SyncActor {
+  const sync = state.sync;
+  return {
+    userId: sync.session?.userId ?? sync.lastOwnerUserId ?? LOCAL_OWNER_ID,
+    displayName: sync.displayName ?? '',
+  };
+}
+
 function commitSnapshot(nextSnapshot: LedgerSnapshot) {
-  const normalized = ensureV3Collections(nextSnapshot);
+  // 先补齐内置集合，再为新实体盖归属人（引擎是纯函数，新建实体默认 ownerId = 'local'）
+  const normalized = attributeSnapshotChanges(
+    state.snapshot,
+    ensureV3Collections(nextSnapshot),
+    currentActor()
+  );
   state = {
     ...state,
     snapshot: normalized,
@@ -154,6 +190,37 @@ function commitSnapshot(nextSnapshot: LedgerSnapshot) {
   };
   emitChange();
   void persistSnapshot(normalized);
+}
+
+/** 切换账号时等待用户确认的登录会话（未写入 SyncState，取消即丢弃） */
+let pendingSwitchSession: SyncSession | null = null;
+
+/** 登录成功：把本机数据认领到该账号名下（同账号重新登录幂等） */
+async function claimSession(session: SyncSession): Promise<void> {
+  const displayName = state.sync.displayName?.trim() || defaultDisplayName(session.email);
+  commitSnapshot(claimLocalSnapshotForUser(state.snapshot, session.userId, displayName));
+  state = { ...state, syncError: null };
+  await commitSyncState({
+    session,
+    displayName,
+    lastOwnerUserId: session.userId,
+    lastSyncedRevision: null,
+    lastSyncedAt: null,
+  });
+}
+
+/** 登录 / 注册成功后的账号切换判断：同账号或首次登录直接认领，不同账号需用户确认 */
+async function adoptSession(session: SyncSession): Promise<AuthOutcome> {
+  if (resolveAccountSwitchDecision(state.sync.lastOwnerUserId, session.userId) === 'confirm') {
+    pendingSwitchSession = session;
+    return {
+      ok: false,
+      error: '本机数据已属于另一个账号，请先确认是否清空本机旧账号缓存',
+      needsAccountSwitch: true,
+    };
+  }
+  await claimSession(session);
+  return { ok: true };
 }
 
 let initPromise: Promise<void> | null = null;
@@ -222,10 +289,45 @@ function requireSupabaseConfig(): SupabaseConfig {
   return config;
 }
 
+/** 共享账本写保护：只读成员不能修改该账本的流水 / 预算（云端 RLS 同样会拒绝，这里提前给出友好提示） */
+function assertLedgerWritable(ledgerId: string | null | undefined) {
+  const userId = state.sync.session?.userId;
+  if (!userId || !ledgerId) return;
+  if (getLedgerAccess(state.snapshot, ledgerId, userId) === 'viewer') {
+    throw new Error('你是该共享账本的只读成员，不能修改账本数据');
+  }
+}
+
+/** 当前登录会话（未登录时抛出可读错误） */
+function requireSession(): SyncSession {
+  const session = state.sync.session;
+  if (!session) throw new Error('请先登录云同步账号');
+  return session;
+}
+
+/** 共享账本服务用的 REST（每个请求自动刷新 token 并在 401 时重试） */
+function createSharedLedgerRest(config: SupabaseConfig): SharedLedgerRest {
+  const rest = createPostgRestClient(config);
+  const run = <T>(fn: (session: SyncSession) => Promise<T>): Promise<T> =>
+    withFreshSession(state.sync.session, fn);
+  return {
+    select: (path, query) => run((s) => rest.select(s, path, query)),
+    upsert: (table, onConflict, rows) => run((s) => rest.upsert(s, table, onConflict, rows)),
+    patch: (table, query, body) => run((s) => rest.patch(s, table, query, body)),
+    rpc: (fn, args) => run((s) => rest.rpc(s, fn, args)),
+  };
+}
+
+function errorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
+
 export const ledgerActions = {
   async initialize(): Promise<void> {
     if (initPromise) return initPromise;
     initPromise = (async () => {
+      // 先读取同步状态：登录态 / 上次认领账号决定新记账数据的归属人
+      await loadSyncState();
       try {
         const loaded = await storage.loadSnapshot();
         if (loaded) {
@@ -274,11 +376,9 @@ export const ledgerActions = {
       }
       emitChange();
       // 启动可选自动同步：已登录且开启开关时在后台同步一次，失败不打扰用户记账
-      void loadSyncState().then(() => {
-        if (state.sync.session && state.sync.autoSyncOnLaunch) {
-          void ledgerActions.syncNow();
-        }
-      });
+      if (state.sync.session && state.sync.autoSyncOnLaunch) {
+        void ledgerActions.syncNow();
+      }
     })();
     return initPromise;
   },
@@ -297,6 +397,25 @@ export const ledgerActions = {
     await commitSyncState({ autoSyncOnLaunch: enabled });
   },
 
+  /** 本机昵称：展示在共享账本的记账人徽章与成员列表中 */
+  async setDisplayName(name: string) {
+    await loadSyncState();
+    const displayName = name.trim();
+    const userId = state.sync.session?.userId;
+    state = {
+      ...state,
+      snapshot: {
+        ...state.snapshot,
+        ledgerMembers: (state.snapshot.ledgerMembers ?? []).map((m) =>
+          userId && m.userId === userId ? { ...m, displayName: displayName || m.displayName } : m
+        ),
+      },
+    };
+    emitChange();
+    void persistSnapshot(state.snapshot);
+    await commitSyncState({ displayName });
+  },
+
   async signIn(email: string, password: string): Promise<AuthOutcome> {
     await loadSyncState();
     const client = createSupabaseClient(requireSupabaseConfig());
@@ -305,13 +424,7 @@ export const ledgerActions = {
       if (!res.ok) {
         return { ok: false, error: res.error };
       }
-      state = { ...state, syncError: null };
-      await commitSyncState({
-        session: res.session,
-        lastSyncedRevision: null,
-        lastSyncedAt: null,
-      });
-      return { ok: true };
+      return await adoptSession(res.session);
     } catch (err: any) {
       return { ok: false, error: err?.message ?? '登录失败' };
     }
@@ -325,15 +438,62 @@ export const ledgerActions = {
       if (!res.ok) {
         return { ok: false, error: res.error };
       }
-      state = { ...state, syncError: null };
-      await commitSyncState({
-        session: res.session,
-        lastSyncedRevision: null,
-        lastSyncedAt: null,
-      });
-      return { ok: true };
+      return await adoptSession(res.session);
     } catch (err: any) {
       return { ok: false, error: err?.message ?? '注册失败' };
+    }
+  },
+
+  /**
+   * 用户确认切换到另一个账号：清空本机旧账号缓存，以全新种子数据认领给新账号，
+   * 随后的 syncNow 会全量拉取新账号数据。旧账号数据仍保留在其云端，不受影响。
+   */
+  async confirmAccountSwitch(): Promise<AuthOutcome> {
+    const session = pendingSwitchSession;
+    pendingSwitchSession = null;
+    if (!session) {
+      return { ok: false, error: '没有待确认的账号切换' };
+    }
+    const displayName = state.sync.displayName?.trim() || defaultDisplayName(session.email);
+    // 不沿用旧账号的 tombstone（否则会把旧账号的删除记录推到新账号名下）
+    const fresh = claimLocalSnapshotForUser(
+      ensureV3Collections(createInitialSnapshot()),
+      session.userId,
+      displayName
+    );
+    state = {
+      ...state,
+      snapshot: attributeSnapshotChanges(null, fresh, {
+        userId: session.userId,
+        displayName,
+      }),
+      syncError: null,
+      autoRecurringNotice: null,
+    };
+    emitChange();
+    void persistSnapshot(state.snapshot);
+    await commitSyncState({
+      session,
+      displayName,
+      lastOwnerUserId: session.userId,
+      lastSyncedRevision: null,
+      lastSyncedAt: null,
+      tableCursors: {},
+      lastPushedAt: null,
+      lastSyncedMetaHash: null,
+    });
+    return { ok: true };
+  },
+
+  /** 取消切换账号：丢弃待确认的登录会话，本机仍保持退出登录状态 */
+  async cancelAccountSwitch() {
+    const session = pendingSwitchSession;
+    pendingSwitchSession = null;
+    if (!session) return;
+    try {
+      await createSupabaseClient(requireSupabaseConfig()).signOut(session);
+    } catch {
+      // 远端登出失败也直接丢弃本地待确认会话
     }
   },
 
@@ -347,19 +507,23 @@ export const ledgerActions = {
         // 远端登出失败也继续清理本地会话
       }
     }
+    pendingSwitchSession = null;
     state = { ...state, syncError: null };
+    // 保留本地数据继续离线可用；清空会话与同步游标，但保留 lastOwnerUserId 供下次登录判断是否串号
     await commitSyncState({
       session: null,
       lastSyncedRevision: null,
       lastSyncedAt: null,
+      tableCursors: {},
+      lastPushedAt: null,
+      lastSyncedMetaHash: null,
     });
   },
 
   /**
-   * 立即同步（乐观锁防覆盖）：
-   * 1. 远端无记录 ➔ 以 revision = 1 插入本地数据；
-   * 2. 远端有记录 ➔ mergeSnapshots(local, remote) 后 PATCH ...&revision=eq.{remoteRev}；
-   * 3. PATCH 返回空数组（并发冲突）➔ 重新拉取、重新合并并重试一次。
+   * 立即同步（V2 关系表增量同步：迁移检查 ➔ Pull ➔ Merge ➔ Push）。
+   * 首次执行自动完成 Phase 1（user_snapshots 整包）➔ Phase 2 的一次性无损迁移；
+   * 每个请求都经由 withFreshSession，token 临期 / 401 自动刷新并重试一次。
    */
   async syncNow(): Promise<SyncResult> {
     await loadSyncState();
@@ -381,60 +545,55 @@ export const ledgerActions = {
     emitChange();
     try {
       const client = createSupabaseClient(config);
-      let retried = false;
-      let outcome: SyncResult | null = null;
-
-      for (let attempt = 0; attempt < 2 && !outcome; attempt += 1) {
-        // 每一轮都用最新的本地快照，避免同步期间用户的新操作被旧数据覆盖
-        const local = state.snapshot;
-        const record = await withFreshSession(state.sync.session, (s) =>
-          client.fetchSnapshot(s)
-        );
-        if (!record) {
-          try {
-            const inserted = await withFreshSession(state.sync.session, (s) =>
-              client.insertSnapshot(s, extractSyncPayload(local))
-            );
-            outcome = { ok: true, revision: inserted.revision, action: 'created' };
-            break;
-          } catch (err) {
-            // 两台设备同时首次同步触发 409：转为重试拉取合并
-            if (err instanceof SupabaseSyncError && err.status === 409 && attempt === 0) {
-              retried = true;
-              continue;
-            }
-            throw err;
-          }
+      const rest = createPostgRestClient(config);
+      const sessionRest: RelationalRest = {
+        select: (path, query) =>
+          withFreshSession(state.sync.session, (s) => rest.select(s, path, query)),
+        upsert: (table, onConflict, rows) =>
+          withFreshSession(state.sync.session, (s) => rest.upsert(s, table, onConflict, rows)),
+        patch: (table, query, body) =>
+          withFreshSession(state.sync.session, (s) => rest.patch(s, table, query, body)),
+      };
+      const result = await runRelationalSync({
+        rest: sessionRest,
+        fetchLegacySnapshot: () => withFreshSession(state.sync.session, (s) => client.fetchSnapshot(s)),
+        userId: startSession.userId,
+        displayName: state.sync.displayName?.trim() || defaultDisplayName(startSession.email),
+        email: startSession.email,
+        snapshot: state.snapshot,
+        syncState: state.sync,
+        getLatestSnapshot: () => state.snapshot,
+        onMerged: (merged) => commitSnapshot(merged),
+      });
+      if (!result.ok) {
+        if (result.unauthorized) {
+          // 刷新也失败：登录态失效，需重新登录
+          await commitSyncState({ session: null });
         }
-        const merged = mergeSnapshots(local, record.payload as Partial<SyncableLedgerPayload>);
-        const updated = await withFreshSession(state.sync.session, (s) =>
-          client.updateSnapshot(s, record.revision, extractSyncPayload(merged))
-        );
-        if (updated) {
-          outcome = { ok: true, revision: updated.revision, action: retried ? 'retried' : 'updated' };
-          // 网络往返期间本地可能有新改动：以当前最新快照再合并一次，避免丢失
-          commitSnapshot(mergeSnapshots(state.snapshot, extractSyncPayload(merged)));
-          break;
-        }
-        // 并发冲突：远端已被其他设备推进，重新拉取并重试一次
-        retried = true;
-        if (attempt === 1) {
-          outcome = { ok: false, error: '云端数据正被其他设备更新，请稍后重试' };
-        }
-    }
-
-      const result = outcome!;
-      if (result.ok) {
-        await commitSyncState({
-          lastSyncedRevision: result.revision,
-          lastSyncedAt: Date.now(),
-        });
+        state = { ...state, syncError: result.error };
+        emitChange();
+        return { ok: false, error: result.error };
       }
-      return result;
+      // 以最新本地快照重新套用本次拉取结果，避免覆盖同步期间的用户改动
+      commitSnapshot(result.remerge());
+      // 只回写同步相关字段，保留同步期间可能变化的昵称 / 开关等本机配置
+      await commitSyncState({
+        syncProtocolVersion: result.syncState.syncProtocolVersion,
+        tableCursors: result.syncState.tableCursors,
+        lastPushedAt: result.syncState.lastPushedAt,
+        lastSyncedAt: result.syncState.lastSyncedAt,
+        lastSyncedRevision: result.syncState.lastSyncedRevision,
+        lastSyncedMetaHash: result.syncState.lastSyncedMetaHash,
+      });
+      return {
+        ok: true,
+        revision: null,
+        action: result.stats.migrated ? 'migrated' : 'incremental',
+        stats: result.stats,
+      };
     } catch (err: any) {
       const message = err?.message ?? '同步失败';
       if (err instanceof SupabaseSyncError && err.unauthorized) {
-        // 刷新也失败：登录态失效，需重新登录
         await commitSyncState({ session: null });
       }
       state = { ...state, syncError: message };
@@ -444,6 +603,120 @@ export const ledgerActions = {
       syncing = false;
       state = { ...state, syncing: false };
       emitChange();
+    }
+  },
+
+  // ==================== 共享账本（ledger_members） ====================
+
+  /** 发起邀请：返回 6 位邀请码与一键复制文案（仅账本拥有者） */
+  async createLedgerInvite(ledgerId: string): Promise<
+    | { ok: true; code: string; message: string; expiresAt: number }
+    | { ok: false; error: string }
+  > {
+    try {
+      const session = requireSession();
+      const ledger = (state.snapshot.ledgers ?? []).find((l) => l.id === ledgerId);
+      if (!ledger) throw new Error('未找到要共享的账本');
+      if (getLedgerAccess(state.snapshot, ledgerId, session.userId) !== 'owner') {
+        throw new Error('只有账本拥有者可以生成邀请码');
+      }
+      const displayName = state.sync.displayName?.trim() || defaultDisplayName(session.email);
+      const res = await requestLedgerInvite(createSharedLedgerRest(requireSupabaseConfig()), {
+        ledger,
+        displayName,
+      });
+      if (!res.ok) return res;
+      commitSnapshot(
+        markLedgerSharedLocally(state.snapshot, {
+          ledgerId,
+          userId: session.userId,
+          role: 'owner',
+          displayName,
+          joinedAt: ledger.createdAt,
+        })
+      );
+      return { ok: true, ...res.value };
+    } catch (err: any) {
+      return { ok: false, error: errorMessage(err, '生成邀请码失败') };
+    }
+  },
+
+  /**
+   * 输入邀请码加入共享账本：成功后立即同步一次（自动补拉该账本与全部历史流水）并切换到该账本。
+   */
+  async joinSharedLedger(code: string, nickname?: string): Promise<AuthOutcome & { ledgerId?: string }> {
+    try {
+      const session = requireSession();
+      const displayName =
+        nickname?.trim() || state.sync.displayName?.trim() || defaultDisplayName(session.email);
+      const res = await requestJoinLedger(createSharedLedgerRest(requireSupabaseConfig()), {
+        code,
+        displayName,
+      });
+      if (!res.ok) return { ok: false, error: res.error };
+      const { ledgerId, role } = res.value;
+      // 先登记 provisional 成员行，便于同步前就能识别该账本的访问级别
+      commitSnapshot(
+        markLedgerSharedLocally(state.snapshot, {
+          ledgerId,
+          userId: session.userId,
+          role,
+          displayName,
+          joinedAt: Date.now(),
+        })
+      );
+      const syncRes = await ledgerActions.syncNow();
+      if (!syncRes.ok) {
+        return { ok: false, error: `已加入共享账本，但拉取数据失败：${syncRes.error}` };
+      }
+      if ((state.snapshot.ledgers ?? []).some((l) => l.id === ledgerId)) {
+        ledgerActions.switchActiveLedger(ledgerId);
+      }
+      return { ok: true, ledgerId };
+    } catch (err: any) {
+      return { ok: false, error: errorMessage(err, '加入共享账本失败') };
+    }
+  },
+
+  /** 退出共享账本（成员本人）：本地移除该账本及仅属于该账本的数据，切回个人默认账本 */
+  async leaveSharedLedger(ledgerId: string): Promise<AuthOutcome> {
+    try {
+      const session = requireSession();
+      const access = getLedgerAccess(state.snapshot, ledgerId, session.userId);
+      if (access === 'owner') throw new Error('账本拥有者不能退出，请直接删除或归档账本');
+      if (access === 'none') throw new Error('你不是该账本的成员');
+      const res = await requestLeaveSharedLedger(createSharedLedgerRest(requireSupabaseConfig()), {
+        ledgerId,
+        userId: session.userId,
+      });
+      if (!res.ok) return { ok: false, error: res.error };
+      commitSnapshot(removeSharedLedgerLocally(state.snapshot, ledgerId));
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: errorMessage(err, '退出共享账本失败') };
+    }
+  },
+
+  /** 移除成员（仅账本拥有者） */
+  async removeLedgerMember(ledgerId: string, userId: string): Promise<AuthOutcome> {
+    try {
+      const session = requireSession();
+      if (getLedgerAccess(state.snapshot, ledgerId, session.userId) !== 'owner') {
+        throw new Error('只有账本拥有者可以移除成员');
+      }
+      const activeMembers = (state.snapshot.ledgerMembers ?? []).filter((m) => m.ledgerId === ledgerId);
+      const ledger = (state.snapshot.ledgers ?? []).find((l) => l.id === ledgerId);
+      if (!ledger) throw new Error('未找到该账本');
+      const res = await requestRemoveMember(createSharedLedgerRest(requireSupabaseConfig()), {
+        ledger,
+        targetUserId: userId,
+        remainingActiveMembers: activeMembers.length - 1,
+      });
+      if (!res.ok) return { ok: false, error: res.error };
+      commitSnapshot(removeLedgerMemberLocally(state.snapshot, ledgerId, userId));
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: errorMessage(err, '移除成员失败') };
     }
   },
 
@@ -480,6 +753,7 @@ export const ledgerActions = {
     primaryCategoryId: string | null;
     monthlyLimit: number;
   }) {
+    assertLedgerWritable(resolveWritableLedgerId(state.snapshot, input.ledgerId));
     commitSnapshot(upsertBudgetRule(state.snapshot, input));
   },
 
@@ -525,26 +799,37 @@ export const ledgerActions = {
   },
 
   createExpenseOrIncome(input: CreateExpenseOrIncomeInput) {
+    assertLedgerWritable(resolveWritableLedgerId(state.snapshot, input.ledgerId));
     commitSnapshot(createExpenseOrIncome(state.snapshot, input));
   },
 
   createTransfer(input: CreateTransferInput) {
+    assertLedgerWritable(resolveWritableLedgerId(state.snapshot, input.ledgerId));
     commitSnapshot(createTransfer(state.snapshot, input));
   },
 
   createRefund(input: CreateRefundInput) {
+    const parent = state.snapshot.transactions.find((t) => t.id === input.parentExpenseId);
+    assertLedgerWritable(parent?.ledgerId);
     commitSnapshot(createRefund(state.snapshot, input));
   },
 
   settleReimbursements(input: SettleReimbursementInput) {
+    assertLedgerWritable(resolveWritableLedgerId(state.snapshot, input.ledgerId));
     commitSnapshot(settleReimbursements(state.snapshot, input));
   },
 
   updateTransaction(input: UpdateTransactionInput) {
-    commitSnapshot(updateTransaction(state.snapshot, input));
+    const existing = state.snapshot.transactions.find((t) => t.id === input.id);
+    assertLedgerWritable(existing?.ledgerId);
+    commitSnapshot(
+      updateTransaction(state.snapshot, { ...input, actorUserId: currentActor().userId })
+    );
   },
 
   deleteTransaction(transactionId: string) {
+    const existing = state.snapshot.transactions.find((t) => t.id === transactionId);
+    assertLedgerWritable(existing?.ledgerId);
     commitSnapshot(deleteTransaction(state.snapshot, transactionId));
   },
 
@@ -683,12 +968,17 @@ export const ledgerActions = {
   importBackupJson(rawJson: string) {
     const normalized = ensureV3Collections(validateAndNormalizeBackup(rawJson));
     const existingCloudOcr = state.snapshot.cloudOcrConfig;
-    const merged: LedgerSnapshot = {
+    let merged: LedgerSnapshot = {
       ...normalized,
       cloudOcrConfig: normalized.cloudOcrConfig?.apiKey?.trim()
         ? normalized.cloudOcrConfig
         : existingCloudOcr,
     };
+    // 已登录时把导入的（可能是旧版本 / 未认领的）备份认领到当前账号名下
+    const actor = currentActor();
+    if (actor.userId !== LOCAL_OWNER_ID) {
+      merged = claimLocalSnapshotForUser(merged, actor.userId, actor.displayName);
+    }
     // 导入是整体替换：为被替换掉的旧实体补 Tombstone，避免它们在下次同步时从云端复活
     commitSnapshot({
       ...merged,

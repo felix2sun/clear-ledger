@@ -100,6 +100,140 @@ function toSession(raw: any): SyncSession {
   };
 }
 
+async function safeFetch(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err: any) {
+    throw new SupabaseSyncError(
+      err?.message?.includes('network') || err?.name === 'TypeError'
+        ? '网络连接失败，请检查网络后重试'
+        : err?.message || '网络请求失败'
+    );
+  }
+}
+
+async function request<T>(
+  url: string,
+  init: RequestInit,
+  mapError: (status: number, body: any) => string
+): Promise<{ status: number; body: T }> {
+  const res = await safeFetch(url, init);
+  const body = await parseJson(res);
+  if (!res.ok) {
+    throw new SupabaseSyncError(mapError(res.status, body), res.status);
+  }
+  return { status: res.status, body: body as T };
+}
+
+/** PostgREST 业务表读写的统一错误文案；常见云端配置问题给出可操作提示 */
+function describeRestError(status: number, body: any): string {
+  const code: string = body?.code ?? '';
+  const detail: string = body?.message || body?.hint || '';
+  if (code === 'PGRST205' || status === 404) {
+    return '云端尚未创建 V2 关系表，请先在 Supabase SQL Editor 执行建表脚本（user_sync_meta / ledgers / transactions 等）';
+  }
+  if (code === '42501' || /permission denied/i.test(detail)) {
+    return '云端拒绝访问（RLS 权限不足），请检查 Supabase 建表脚本中的 GRANT 与 RLS 策略';
+  }
+  if (status === 401) return '登录已过期，请重新登录';
+  if (status === 409) return '云端数据已存在，请重新同步';
+  return detail ? `云端请求失败（HTTP ${status}：${detail}）` : `云端请求失败（HTTP ${status}）`;
+}
+
+/** 把 PostgREST 查询参数拼到 URL 上（值做 URL 编码；表名来自代码常量不做编码） */
+function buildRestUrl(baseUrl: string, path: string, query?: Record<string, string>): string {
+  const url = `${baseUrl}/rest/v1/${path}`;
+  if (!query) return url;
+  const pairs = Object.entries(query).map(
+    ([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`
+  );
+  return pairs.length > 0 ? `${url}?${pairs.join('&')}` : url;
+}
+
+/**
+ * V2 关系表同步使用的通用 PostgREST 客户端（与 SupabaseClient 共用纯 fetch、Publishable Key 兼容鉴权与错误映射）。
+ * 不依赖 supabase-js；每个方法显式传入会话，便于上层统一做 token 刷新与 401 重试。
+ */
+export interface PostgRestClient {
+  /** GET 行（数组）；query 为 PostgREST 过滤 / 排序 / 分页参数 */
+  select<T = Record<string, unknown>>(session: SyncSession, path: string, query: Record<string, string>): Promise<T[]>;
+  /** 批量 Upsert：POST + Prefer: resolution=merge-duplicates,return=minimal */
+  upsert(session: SyncSession, table: string, onConflict: string, rows: unknown[]): Promise<void>;
+  /** 按过滤条件部分更新（用于推送软删除 deleted_at） */
+  patch(session: SyncSession, table: string, query: Record<string, string>, body: Record<string, unknown>): Promise<void>;
+  /** 调用 Postgres 函数（如 join_ledger_by_invite） */
+  rpc<T = unknown>(session: SyncSession, fn: string, args: Record<string, unknown>): Promise<T>;
+}
+
+export function createPostgRestClient(config: SupabaseConfig): PostgRestClient {
+  const baseUrl = normalizeProjectUrl(config.supabaseUrl);
+
+  const headers = (session: SyncSession, prefer: string) => ({
+    apikey: config.supabaseAnonKey,
+    Authorization: `Bearer ${session.accessToken}`,
+    'Content-Type': 'application/json',
+    Prefer: prefer,
+  });
+
+  return {
+    select: async <T>(session: SyncSession, path: string, query: Record<string, string>): Promise<T[]> => {
+      const { body } = await request<unknown[]>(
+        buildRestUrl(baseUrl, path, query),
+        { method: 'GET', headers: headers(session, 'return=representation') },
+        describeRestError
+      );
+      return (Array.isArray(body) ? body : []) as T[];
+    },
+
+    async upsert(session, table, onConflict, rows) {
+      await request<unknown>(
+        buildRestUrl(baseUrl, table, { on_conflict: onConflict }),
+        {
+          method: 'POST',
+          headers: headers(session, 'resolution=merge-duplicates,return=minimal'),
+          body: JSON.stringify(rows),
+        },
+        describeRestError
+      );
+    },
+
+    async patch(session, table, query, body) {
+      await request<unknown>(
+        buildRestUrl(baseUrl, table, query),
+        {
+          method: 'PATCH',
+          headers: headers(session, 'return=minimal'),
+          body: JSON.stringify(body),
+        },
+        describeRestError
+      );
+    },
+
+    rpc: async <T>(session: SyncSession, fn: string, args: Record<string, unknown>): Promise<T> => {
+      const { body } = await request<T>(
+        buildRestUrl(baseUrl, `rpc/${fn}`),
+        {
+          method: 'POST',
+          headers: headers(session, 'return=representation'),
+          body: JSON.stringify(args),
+        },
+        describeRpcError
+      );
+      return body;
+    },
+  };
+}
+
+/** Postgres 函数 RAISE EXCEPTION 的 message 转为可读提示（如邀请码失效） */
+function describeRpcError(status: number, body: any): string {
+  const raw: string = body?.message ?? '';
+  if (raw === 'INVITE_NOT_FOUND') return '邀请码不存在，请核对后重试';
+  if (raw === 'INVITE_EXPIRED') return '邀请码已过期，请让对方重新生成';
+  if (raw === 'INVITE_LIMIT_REACHED') return '该邀请码的使用次数已达上限';
+  if (raw === 'UNAUTHORIZED' || status === 401) return '登录已过期，请重新登录';
+  return describeRestError(status, body);
+}
+
 /** accessToken 剩余有效期不足 60 秒即视为即将过期 */
 export function isSessionExpiring(session: SyncSession, now = Date.now()): boolean {
   return !session.expiresAt || session.expiresAt - now < 60_000;
@@ -145,31 +279,6 @@ export function createSupabaseClient(config: SupabaseConfig): SupabaseClient {
     'Content-Type': 'application/json',
     Prefer: 'return=representation',
   });
-
-  async function safeFetch(url: string, init: RequestInit): Promise<Response> {
-    try {
-      return await fetch(url, init);
-    } catch (err: any) {
-      throw new SupabaseSyncError(
-        err?.message?.includes('network') || err?.name === 'TypeError'
-          ? '网络连接失败，请检查网络后重试'
-          : err?.message || '网络请求失败'
-      );
-    }
-  }
-
-  async function request<T>(
-    url: string,
-    init: RequestInit,
-    mapError: (status: number, body: any) => string
-  ): Promise<{ status: number; body: T }> {
-    const res = await safeFetch(url, init);
-    const body = await parseJson(res);
-    if (!res.ok) {
-      throw new SupabaseSyncError(mapError(res.status, body), res.status);
-    }
-    return { status: res.status, body: body as T };
-  }
 
   async function tokenRequest(path: string, body: Record<string, unknown>): Promise<SyncSession> {
     const { body: raw } = await request<any>(

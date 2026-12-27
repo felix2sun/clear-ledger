@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Image,
   Modal,
@@ -70,15 +70,26 @@ export function BatchOcrReviewModal({
     setTimeout(() => setToast(null), 2500);
   };
 
-  useEffect(() => {
-    if (!visible) return;
-    setDrafts(initialDrafts);
-    setCheckedIds(initialDrafts.filter((d) => d.amount > 0).map((d) => d.id));
-    setExpandedEditId(initialDrafts.find((d) => d.amount <= 0)?.id ?? null);
-    setEditingTimeDraftId(null);
-    setPasteText('');
-    setToast(null);
-  }, [visible, initialDrafts]);
+  // 打开弹窗 / 草稿变化时在渲染期重置为初始草稿（不经过 effect，首帧即为重置后的状态）
+  const [appliedInput, setAppliedInput] = useState<{
+    visible: boolean;
+    initialDrafts: ParsedReceiptDraft[];
+  } | null>(null);
+  if (
+    !appliedInput ||
+    appliedInput.visible !== visible ||
+    appliedInput.initialDrafts !== initialDrafts
+  ) {
+    setAppliedInput({ visible, initialDrafts });
+    if (visible) {
+      setDrafts(initialDrafts);
+      setCheckedIds(initialDrafts.filter((d) => d.amount > 0).map((d) => d.id));
+      setExpandedEditId(initialDrafts.find((d) => d.amount <= 0)?.id ?? null);
+      setEditingTimeDraftId(null);
+      setPasteText('');
+      setToast(null);
+    }
+  }
 
   const activeAccounts = useMemo(
     () => snapshot.accounts.filter((a) => !a.isArchived),
@@ -91,15 +102,17 @@ export function BatchOcrReviewModal({
   }, [snapshot.accounts]);
 
   const categoryIndex = useMemo(() => {
-    const byId = new Map(snapshot.categories.map((c) => [c.id, c]));
-    const primaryExpense = snapshot.categories
+    // 先取出分类数组：依赖只跟随 snapshot.categories 的引用变化
+    const categories = snapshot.categories;
+    const byId = new Map(categories.map((c) => [c.id, c]));
+    const primaryExpense = categories
       .filter((c) => !c.isArchived && c.type === 'expense' && c.parentId === null && !c.systemKey)
       .sort((a, b) => a.sortOrder - b.sortOrder);
-    const primaryIncome = snapshot.categories
+    const primaryIncome = categories
       .filter((c) => !c.isArchived && c.type === 'income' && c.parentId === null && !c.systemKey)
       .sort((a, b) => a.sortOrder - b.sortOrder);
-    const childrenByParent = new Map<string, typeof snapshot.categories>();
-    for (const c of snapshot.categories) {
+    const childrenByParent = new Map<string, typeof categories>();
+    for (const c of categories) {
       if (c.isArchived || !c.parentId || c.systemKey) continue;
       const list = childrenByParent.get(c.parentId);
       if (list) list.push(c);

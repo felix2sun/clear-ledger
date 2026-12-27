@@ -1,4 +1,4 @@
-import { Account, Category, DEFAULT_LEDGER_ID, LedgerBook, Tag } from '../types/ledger';
+import { Account, Category, DEFAULT_LEDGER_ID, LedgerBook, LOCAL_OWNER_ID, Tag } from '../types/ledger';
 
 export function buildDefaultLedgers(now: number = Date.now()): LedgerBook[] {
   return [
@@ -12,6 +12,7 @@ export function buildDefaultLedgers(now: number = Date.now()): LedgerBook[] {
       sortOrder: 1,
       createdAt: now,
       updatedAt: now,
+      ownerId: LOCAL_OWNER_ID,
     },
   ];
 }
@@ -23,13 +24,13 @@ interface CategorySeedGroup {
   icon: string;
   color: string;
   isSystem?: boolean;
-  children: Array<{
+  children: {
     id: string;
     name: string;
     icon: string;
     isSystem?: boolean;
     systemKey?: Category['systemKey'];
-  }>;
+  }[];
 }
 
 function flattenCategoryGroups(groups: CategorySeedGroup[], now: number): Category[] {
@@ -49,6 +50,7 @@ function flattenCategoryGroups(groups: CategorySeedGroup[], now: number): Catego
       sortOrder: parentOrder,
       createdAt: now,
       updatedAt: now,
+      ownerId: LOCAL_OWNER_ID,
     });
     parentOrder += 1;
 
@@ -67,6 +69,7 @@ function flattenCategoryGroups(groups: CategorySeedGroup[], now: number): Catego
         sortOrder: childOrder,
         createdAt: now,
         updatedAt: now,
+        ownerId: LOCAL_OWNER_ID,
       });
       childOrder += 1;
     }
@@ -346,6 +349,7 @@ export function buildDefaultSeedData(now: number = Date.now()): {
       sortOrder: 1,
       createdAt: now,
       updatedAt: now,
+      ownerId: LOCAL_OWNER_ID,
     },
     {
       id: 'acc_alipay',
@@ -362,6 +366,7 @@ export function buildDefaultSeedData(now: number = Date.now()): {
       sortOrder: 2,
       createdAt: now,
       updatedAt: now,
+      ownerId: LOCAL_OWNER_ID,
     },
     {
       id: 'acc_debit',
@@ -378,6 +383,7 @@ export function buildDefaultSeedData(now: number = Date.now()): {
       sortOrder: 3,
       createdAt: now,
       updatedAt: now,
+      ownerId: LOCAL_OWNER_ID,
     },
     {
       id: 'acc_cash',
@@ -394,6 +400,7 @@ export function buildDefaultSeedData(now: number = Date.now()): {
       sortOrder: 4,
       createdAt: now,
       updatedAt: now,
+      ownerId: LOCAL_OWNER_ID,
     },
     {
       id: 'acc_credit_card',
@@ -410,6 +417,7 @@ export function buildDefaultSeedData(now: number = Date.now()): {
       sortOrder: 5,
       createdAt: now,
       updatedAt: now,
+      ownerId: LOCAL_OWNER_ID,
     },
     {
       id: 'acc_huabei',
@@ -426,6 +434,7 @@ export function buildDefaultSeedData(now: number = Date.now()): {
       sortOrder: 6,
       createdAt: now,
       updatedAt: now,
+      ownerId: LOCAL_OWNER_ID,
     },
   ];
 
@@ -491,10 +500,10 @@ export function buildDefaultSeedData(now: number = Date.now()): {
   ];
 
   const tags: Tag[] = [
-    { id: 'tag_trip', name: '出差', color: '#2563EB', isArchived: false, createdAt: now, updatedAt: now },
-    { id: 'tag_travel', name: '旅行', color: '#0F766E', isArchived: false, createdAt: now, updatedAt: now },
-    { id: 'tag_social', name: '人情', color: '#D97706', isArchived: false, createdAt: now, updatedAt: now },
-    { id: 'tag_family', name: '家庭', color: '#7C3AED', isArchived: false, createdAt: now, updatedAt: now },
+    { id: 'tag_trip', name: '出差', color: '#2563EB', isArchived: false, createdAt: now, updatedAt: now, ownerId: LOCAL_OWNER_ID },
+    { id: 'tag_travel', name: '旅行', color: '#0F766E', isArchived: false, createdAt: now, updatedAt: now, ownerId: LOCAL_OWNER_ID },
+    { id: 'tag_social', name: '人情', color: '#D97706', isArchived: false, createdAt: now, updatedAt: now, ownerId: LOCAL_OWNER_ID },
+    { id: 'tag_family', name: '家庭', color: '#7C3AED', isArchived: false, createdAt: now, updatedAt: now, ownerId: LOCAL_OWNER_ID },
   ];
 
   return { ledgers: buildDefaultLedgers(now), accounts, categories, tags };

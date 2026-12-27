@@ -20,13 +20,17 @@ export function useModalKeyboardPadding(active: boolean = true): {
 } {
   const [keyboardHeight, setKeyboardHeight] = useState(0);
   const [containerHeight, setContainerHeight] = useState(0);
-  const maxHeightRef = useRef(0);
+  const [maxHeight, setMaxHeight] = useState(0);
+  // active 切换时监听器已卸载，可能错过 keyboardDidHide；在渲染期对比上一次的 active 复位，
+  // 避免下次打开弹窗时被残留的键盘高度顶起
+  const [prevActive, setPrevActive] = useState(active);
+  if (prevActive !== active) {
+    setPrevActive(active);
+    setKeyboardHeight(0);
+  }
 
   useEffect(() => {
-    if (!active || Platform.OS === 'web') {
-      setKeyboardHeight(0);
-      return;
-    }
+    if (!active || Platform.OS === 'web') return;
     const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
     const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
 
@@ -46,18 +50,16 @@ export function useModalKeyboardPadding(active: boolean = true): {
   const onLayout = useCallback((e: LayoutChangeEvent) => {
     const h = e.nativeEvent.layout.height;
     if (h <= 0) return;
-    if (h > maxHeightRef.current) {
-      maxHeightRef.current = h;
-    }
     setContainerHeight(h);
+    setMaxHeight((prev) => Math.max(prev, h));
   }, []);
 
   let paddingBottom = 0;
   if (keyboardHeight > 0) {
     if (Platform.OS === 'ios') {
       paddingBottom = keyboardHeight;
-    } else if (maxHeightRef.current > 0 && containerHeight > 0) {
-      const shrunk = Math.max(0, maxHeightRef.current - containerHeight);
+    } else if (maxHeight > 0 && containerHeight > 0) {
+      const shrunk = Math.max(0, maxHeight - containerHeight);
       paddingBottom = Math.max(0, keyboardHeight - shrunk);
     } else {
       paddingBottom = keyboardHeight;

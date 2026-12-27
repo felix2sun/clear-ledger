@@ -47,7 +47,10 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         is_archived INTEGER NOT NULL,
         sort_order INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        owner_id TEXT,
+        is_shared INTEGER NOT NULL DEFAULT 0,
+        my_role TEXT
       );
 
       CREATE TABLE IF NOT EXISTS budgets (
@@ -55,7 +58,8 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         ledger_id TEXT NOT NULL,
         primary_category_id TEXT,
         monthly_limit INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        owner_id TEXT
       );
 
       CREATE TABLE IF NOT EXISTS recurring_rules (
@@ -75,7 +79,8 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         last_run_at INTEGER,
         enabled INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        owner_id TEXT
       );
 
       CREATE TABLE IF NOT EXISTS accounts (
@@ -95,7 +100,8 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         repayment_day INTEGER,
         sort_order INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        owner_id TEXT
       );
 
       CREATE TABLE IF NOT EXISTS categories (
@@ -110,7 +116,8 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         is_archived INTEGER NOT NULL,
         sort_order INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        owner_id TEXT
       );
 
       CREATE TABLE IF NOT EXISTS tags (
@@ -119,7 +126,8 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         color TEXT NOT NULL,
         is_archived INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        owner_id TEXT
       );
 
       CREATE TABLE IF NOT EXISTS transactions (
@@ -139,7 +147,13 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         note TEXT NOT NULL,
         external_ref TEXT,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        owner_id TEXT,
+        created_by TEXT,
+        created_by_name TEXT NOT NULL DEFAULT '',
+        account_label TEXT NOT NULL DEFAULT '',
+        to_account_label TEXT NOT NULL DEFAULT '',
+        category_label TEXT NOT NULL DEFAULT ''
       );
 
       CREATE TABLE IF NOT EXISTS transaction_tags (
@@ -193,6 +207,29 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
     } catch {
       // already migrated
     }
+
+    // V2 云同步（登录认领 / 共享账本）：归属人、记账人与展示快照列，旧数据无损升级
+    const addColumn = async (sql: string) => {
+      try {
+        await db.execAsync(sql);
+      } catch {
+        // already migrated
+      }
+    };
+    await addColumn('ALTER TABLE ledgers ADD COLUMN owner_id TEXT;');
+    await addColumn('ALTER TABLE ledgers ADD COLUMN is_shared INTEGER NOT NULL DEFAULT 0;');
+    await addColumn('ALTER TABLE ledgers ADD COLUMN my_role TEXT;');
+    await addColumn('ALTER TABLE accounts ADD COLUMN owner_id TEXT;');
+    await addColumn('ALTER TABLE categories ADD COLUMN owner_id TEXT;');
+    await addColumn('ALTER TABLE tags ADD COLUMN owner_id TEXT;');
+    await addColumn('ALTER TABLE budgets ADD COLUMN owner_id TEXT;');
+    await addColumn('ALTER TABLE recurring_rules ADD COLUMN owner_id TEXT;');
+    await addColumn('ALTER TABLE transactions ADD COLUMN owner_id TEXT;');
+    await addColumn('ALTER TABLE transactions ADD COLUMN created_by TEXT;');
+    await addColumn("ALTER TABLE transactions ADD COLUMN created_by_name TEXT NOT NULL DEFAULT '';");
+    await addColumn("ALTER TABLE transactions ADD COLUMN account_label TEXT NOT NULL DEFAULT '';");
+    await addColumn("ALTER TABLE transactions ADD COLUMN to_account_label TEXT NOT NULL DEFAULT '';");
+    await addColumn("ALTER TABLE transactions ADD COLUMN category_label TEXT NOT NULL DEFAULT '';");
 
     return db;
   }
@@ -267,6 +304,17 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
       }
     }
 
+    let ledgerMembers: LedgerSnapshot['ledgerMembers'] = undefined;
+    const rawLedgerMembers = metaMap.get('ledger_members');
+    if (rawLedgerMembers) {
+      try {
+        const parsedMembers = JSON.parse(rawLedgerMembers);
+        ledgerMembers = Array.isArray(parsedMembers) ? parsedMembers : undefined;
+      } catch {
+        ledgerMembers = undefined;
+      }
+    }
+
     const ledgerRows = await db.getAllAsync<any>(
       'SELECT * FROM ledgers ORDER BY sort_order ASC, created_at ASC'
     );
@@ -309,6 +357,9 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
             sortOrder: r.sort_order,
             createdAt: r.created_at,
             updatedAt: r.updated_at,
+            ownerId: r.owner_id ?? undefined,
+            isShared: Boolean(r.is_shared),
+            myRole: r.my_role ?? undefined,
           }))
         : buildDefaultLedgers();
 
@@ -318,6 +369,7 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
       primaryCategoryId: r.primary_category_id ?? null,
       monthlyLimit: r.monthly_limit,
       updatedAt: r.updated_at,
+      ownerId: r.owner_id ?? undefined,
     }));
 
     const recurringRules: RecurringRule[] = recurringRows.map((r) => {
@@ -345,6 +397,7 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         enabled: Boolean(r.enabled),
         createdAt: r.created_at,
         updatedAt: r.updated_at,
+        ownerId: r.owner_id ?? undefined,
       };
     });
 
@@ -366,6 +419,7 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
       sortOrder: r.sort_order,
       createdAt: r.created_at,
       updatedAt: r.updated_at,
+      ownerId: r.owner_id ?? undefined,
     }));
 
     const categories: Category[] = categoryRows.map((r) => ({
@@ -381,6 +435,7 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
       sortOrder: r.sort_order,
       createdAt: r.created_at,
       updatedAt: r.updated_at,
+      ownerId: r.owner_id ?? undefined,
     }));
 
     const tags: Tag[] = tagRows.map((r) => ({
@@ -390,6 +445,7 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
       isArchived: Boolean(r.is_archived),
       createdAt: r.created_at,
       updatedAt: r.updated_at,
+      ownerId: r.owner_id ?? undefined,
     }));
 
     const transactions: Transaction[] = txRows.map((r) => ({
@@ -409,6 +465,12 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
       note: r.note,
       tagIds: tagMap.get(r.id) ?? [],
       externalRef: r.external_ref ?? null,
+      ownerId: r.owner_id ?? undefined,
+      createdBy: r.created_by ?? undefined,
+      createdByName: r.created_by_name ?? '',
+      accountLabel: r.account_label ?? '',
+      toAccountLabel: r.to_account_label ?? '',
+      categoryLabel: r.category_label ?? '',
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     }));
@@ -433,6 +495,7 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
       merchants,
       transactions,
       reimbursementItems,
+      ledgerMembers,
       tombstones,
       merchantCategoryMap,
       cloudOcrConfig,
@@ -526,12 +589,20 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
           JSON.stringify(snapshot.cloudOcrConfig)
         );
       }
+      if (snapshot.ledgerMembers && snapshot.ledgerMembers.length > 0) {
+        await db.runAsync(
+          'INSERT INTO app_meta (key, value) VALUES (?, ?)',
+          'ledger_members',
+          JSON.stringify(snapshot.ledgerMembers)
+        );
+      }
 
       for (const l of snapshot.ledgers ?? buildDefaultLedgers()) {
         await db.runAsync(
           `INSERT INTO ledgers (
-            id, name, icon, color, is_default, is_archived, sort_order, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, name, icon, color, is_default, is_archived, sort_order, created_at, updated_at,
+            owner_id, is_shared, my_role
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           l.id,
           l.name,
           l.icon,
@@ -540,19 +611,23 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
           l.isArchived ? 1 : 0,
           l.sortOrder,
           l.createdAt,
-          l.updatedAt
+          l.updatedAt,
+          l.ownerId ?? null,
+          l.isShared ? 1 : 0,
+          l.myRole ?? null
         );
       }
 
       for (const b of snapshot.budgets ?? []) {
         await db.runAsync(
-          `INSERT INTO budgets (id, ledger_id, primary_category_id, monthly_limit, updated_at)
-           VALUES (?, ?, ?, ?, ?)`,
+          `INSERT INTO budgets (id, ledger_id, primary_category_id, monthly_limit, updated_at, owner_id)
+           VALUES (?, ?, ?, ?, ?, ?)`,
           b.id,
           b.ledgerId,
           b.primaryCategoryId,
           b.monthlyLimit,
-          b.updatedAt
+          b.updatedAt,
+          b.ownerId ?? null
         );
       }
 
@@ -560,8 +635,9 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         await db.runAsync(
           `INSERT INTO recurring_rules (
             id, name, ledger_id, type, amount, fee_amount, account_id, to_account_id,
-            category_id, tag_ids_json, note, frequency, next_run_at, last_run_at, enabled, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            category_id, tag_ids_json, note, frequency, next_run_at, last_run_at, enabled, created_at, updated_at,
+            owner_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           r.id,
           r.name,
           r.ledgerId,
@@ -578,7 +654,8 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
           r.lastRunAt,
           r.enabled ? 1 : 0,
           r.createdAt,
-          r.updatedAt
+          r.updatedAt,
+          r.ownerId ?? null
         );
       }
 
@@ -587,8 +664,8 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
           `INSERT INTO accounts (
             id, name, kind, sub_type, initial_balance, current_balance,
             currency, icon, color, include_in_net_worth, is_archived,
-            is_hidden, billing_day, repayment_day, sort_order, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            is_hidden, billing_day, repayment_day, sort_order, created_at, updated_at, owner_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           a.id,
           a.name,
           a.kind,
@@ -605,15 +682,17 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
           a.repaymentDay ?? null,
           a.sortOrder,
           a.createdAt,
-          a.updatedAt
+          a.updatedAt,
+          a.ownerId ?? null
         );
       }
 
       for (const c of snapshot.categories) {
         await db.runAsync(
           `INSERT OR REPLACE INTO categories (
-            id, parent_id, type, name, icon, color, is_system, system_key, is_archived, sort_order, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, parent_id, type, name, icon, color, is_system, system_key, is_archived, sort_order, created_at, updated_at,
+            owner_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           c.id,
           c.parentId,
           c.type,
@@ -625,20 +704,22 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
           c.isArchived ? 1 : 0,
           c.sortOrder,
           c.createdAt,
-          c.updatedAt
+          c.updatedAt,
+          c.ownerId ?? null
         );
       }
 
       for (const t of snapshot.tags) {
         await db.runAsync(
-          `INSERT INTO tags (id, name, color, is_archived, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO tags (id, name, color, is_archived, created_at, updated_at, owner_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
           t.id,
           t.name,
           t.color,
           t.isArchived ? 1 : 0,
           t.createdAt,
-          t.updatedAt
+          t.updatedAt,
+          t.ownerId ?? null
         );
       }
 
@@ -646,8 +727,9 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
         await db.runAsync(
           `INSERT INTO transactions (
             id, ledger_id, type, amount, fee_amount, account_id, to_account_id, category_id,
-            parent_transaction_id, reimbursable_status, currency, occurred_at, merchant, note, external_ref, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            parent_transaction_id, reimbursable_status, currency, occurred_at, merchant, note, external_ref, created_at, updated_at,
+            owner_id, created_by, created_by_name, account_label, to_account_label, category_label
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           tx.id,
           tx.ledgerId || DEFAULT_LEDGER_ID,
           tx.type,
@@ -664,7 +746,13 @@ class ExpoSQLiteStorageAdapter implements LedgerStorageAdapter {
           tx.note,
           tx.externalRef ?? null,
           tx.createdAt,
-          tx.updatedAt
+          tx.updatedAt,
+          tx.ownerId ?? null,
+          tx.createdBy ?? null,
+          tx.createdByName ?? '',
+          tx.accountLabel ?? '',
+          tx.toAccountLabel ?? '',
+          tx.categoryLabel ?? ''
         );
 
         for (const tagId of tx.tagIds) {

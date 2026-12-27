@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   BackHandler,
   PanResponder,
@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { ToastBanner } from '../components/ConfirmDialog';
 import { COLORS } from '../constants/theme';
+import { useStableCallback } from '../hooks/useStableCallback';
 import {
   getCategoryDisplayPath,
   getTransactionLedgerId,
@@ -64,17 +65,17 @@ export function AccountTransactionsScreen({
   const [toast, setToast] = useState<string | null>(null);
   const [expandedMap, setExpandedMap] = useState<Record<string, boolean>>({});
 
-  // 支持安卓系统返回键 / 手势返回，以及 iOS 左侧边缘右滑返回
-  const onBackRef = useRef(onBack);
-  onBackRef.current = onBack;
+  // 支持安卓系统返回键 / 手势返回，以及 iOS 左侧边缘右滑返回。
+  // 返回回调经稳定回调转发：BackHandler 与 PanResponder 只绑定一次，始终调用最新的 onBack
+  const handleBack = useStableCallback(onBack);
 
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      onBackRef.current();
+      handleBack();
       return true;
     });
     return () => sub.remove();
-  }, []);
+  }, [handleBack]);
 
   const edgeBackResponder = useMemo(
     () =>
@@ -83,11 +84,11 @@ export function AccountTransactionsScreen({
           e.nativeEvent.pageX < 36 && g.dx > 16 && Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
         onPanResponderRelease: (_e, g) => {
           if (g.dx > 60) {
-            onBackRef.current();
+            handleBack();
           }
         },
       }),
-    []
+    [handleBack]
   );
 
   const account = useMemo(

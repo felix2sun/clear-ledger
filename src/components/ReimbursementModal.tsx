@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 import { COLORS } from '../constants/theme';
+import { useNow } from '../hooks/useNow';
 import {
   getCategoryDisplayPath,
   getRefundedAmountForExpense,
@@ -49,10 +50,11 @@ export function ReimbursementModal({
     [snapshot.accounts]
   );
 
+  const now = useNow(visible);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [actualAmountInput, setActualAmountInput] = useState('');
   const [receiveAccountId, setReceiveAccountId] = useState('');
-  const [settleDateInput, setSettleDateInput] = useState(formatDateInput(Date.now()));
+  const [settleDateInput, setSettleDateInput] = useState(() => formatDateInput(Date.now()));
   const [note, setNote] = useState('');
   const [toast, setToast] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(
     null
@@ -63,19 +65,23 @@ export function ReimbursementModal({
     setTimeout(() => setToast(null), 2400);
   };
 
-  useEffect(() => {
-    if (!visible) return;
-    setSelectedIds([]);
-    setActualAmountInput('');
-    const defaultDebit =
-      activeAccounts.find((a) => a.subType === 'debit_card')?.id ??
-      activeAccounts[0]?.id ??
-      '';
-    setReceiveAccountId(defaultDebit);
-    setSettleDateInput(formatDateInput(Date.now()));
-    setNote('');
-    setToast(null);
-  }, [visible]);
+  // 打开弹窗时在渲染期重置为初始状态（不经过 effect，首帧即为重置后的状态）
+  const [appliedVisible, setAppliedVisible] = useState<boolean | null>(null);
+  if (appliedVisible !== visible) {
+    setAppliedVisible(visible);
+    if (visible) {
+      setSelectedIds([]);
+      setActualAmountInput('');
+      const defaultDebit =
+        activeAccounts.find((a) => a.subType === 'debit_card')?.id ??
+        activeAccounts[0]?.id ??
+        '';
+      setReceiveAccountId(defaultDebit);
+      setSettleDateInput(formatDateInput(now));
+      setNote('');
+      setToast(null);
+    }
+  }
 
   const selectedTotalPrincipal = useMemo(() => {
     const idSet = new Set(selectedIds);

@@ -4,7 +4,7 @@ import {
   LedgerSnapshot,
   Transaction,
 } from '../types/ledger';
-import { getDateKey, getYearMonth, isSameYearMonth } from '../utils/date';
+import { getYearMonth, isSameYearMonth } from '../utils/date';
 import { getTransactionLedgerId } from './ledgerEngine';
 
 export type ReportPeriod =

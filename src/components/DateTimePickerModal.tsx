@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { COLORS } from '../constants/theme';
+import { useNow } from '../hooks/useNow';
 import { shiftMonth } from '../utils/date';
 import { QuickModal } from './QuickModal';
 
@@ -26,6 +27,7 @@ export function DateTimePickerModal({
   onClose,
   inline = false,
 }: DateTimePickerModalProps) {
+  const nowTs = useNow(visible);
   const [viewYear, setViewYear] = useState(2026);
   const [viewMonth, setViewMonth] = useState(12);
   const [selectedYear, setSelectedYear] = useState(2026);
@@ -47,16 +49,17 @@ export function DateTimePickerModal({
     setSelectedMinute(d.getMinutes());
   };
 
-  useEffect(() => {
-    if (visible) {
-      applyTimestamp(value || Date.now());
-    }
-  }, [visible, value]);
+  // 打开或 value 变化时在渲染期直接套用目标时间（不经过 effect，首帧即为正确日期）
+  const [applied, setApplied] = useState<{ visible: boolean; value: number } | null>(null);
+  if (!applied || applied.visible !== visible || applied.value !== value) {
+    setApplied({ visible, value });
+    if (visible) applyTimestamp(value || nowTs);
+  }
 
   const calendarCells = useMemo(() => {
     const firstDayWeekday = new Date(viewYear, viewMonth - 1, 1).getDay();
     const daysInMonth = new Date(viewYear, viewMonth, 0).getDate();
-    const cells: Array<number | null> = [];
+    const cells: (number | null)[] = [];
     for (let i = 0; i < firstDayWeekday; i += 1) {
       cells.push(null);
     }

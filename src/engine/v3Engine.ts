@@ -9,6 +9,7 @@ import {
   DEFAULT_LEDGER_ID,
   LedgerBook,
   LedgerSnapshot,
+  LOCAL_OWNER_ID,
   RecurringFrequency,
   RecurringRule,
 } from '../types/ledger';
@@ -106,7 +107,7 @@ export function ensureV3Collections(snapshot: LedgerSnapshot, now: number = Date
 // ==================== 账户类型（账户分类） ====================
 
 export function buildDefaultAccountTypes(now: number = Date.now()): AccountTypeDef[] {
-  return (Object.keys(ACCOUNT_SUBTYPE_META) as Array<keyof typeof ACCOUNT_SUBTYPE_META>).map(
+  return (Object.keys(ACCOUNT_SUBTYPE_META) as (keyof typeof ACCOUNT_SUBTYPE_META)[]).map(
     (key, idx) => ({
       id: key,
       name: ACCOUNT_SUBTYPE_META[key].label,
@@ -224,7 +225,7 @@ export function deleteAccountType(snapshot: LedgerSnapshot, typeId: string): Led
 // ==================== 内置转账分类 ====================
 
 export function buildDefaultTransferCategories(now: number = Date.now()): Category[] {
-  const defs: Array<[string, string, string]> = [
+  const defs: [string, string, string][] = [
     ['cat_tr_credit_repay', '信用卡还款', '💳'],
     ['cat_tr_topup', '充值提现', '🏧'],
     ['cat_tr_invest', '理财存取', '📈'],
@@ -245,6 +246,7 @@ export function buildDefaultTransferCategories(now: number = Date.now()): Catego
     sortOrder: idx + 1,
     createdAt: now,
     updatedAt: now,
+    ownerId: LOCAL_OWNER_ID,
   }));
 }
 
@@ -310,6 +312,9 @@ export function saveLedgerBook(
     sortOrder: maxOrder + 1,
     createdAt: now,
     updatedAt: now,
+    ownerId: LOCAL_OWNER_ID,
+    isShared: false,
+    myRole: 'owner',
   };
 
   return {
@@ -455,6 +460,7 @@ export function upsertBudgetRule(
     primaryCategoryId: input.primaryCategoryId,
     monthlyLimit: limit,
     updatedAt: now,
+    ownerId: LOCAL_OWNER_ID,
   };
   return {
     ...norm,
@@ -694,6 +700,7 @@ export function saveRecurringRule(
     enabled: input.enabled ?? true,
     createdAt: now,
     updatedAt: now,
+    ownerId: LOCAL_OWNER_ID,
   };
 
   return {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   Modal,
   PanResponder,
@@ -14,6 +14,13 @@ import { ConfirmDialog, ToastBanner } from '../components/ConfirmDialog';
 import { DayTotal, MonthCalendar } from '../components/MonthCalendar';
 import { QuickModal } from '../components/QuickModal';
 import { COLORS } from '../constants/theme';
+import { getOtherCreatorName, getTransactionCreatorName, isOtherCreator } from '../engine/claimEngine';
+import {
+  canUserEditTransaction,
+  getLedgerMembers,
+  isSharedLedger,
+} from '../engine/ledgerAccess';
+import { useStableCallback } from '../hooks/useStableCallback';
 import {
   computeMonthlySummary,
   getCategoryDisplayPath,
@@ -21,9 +28,11 @@ import {
   getTransactionLedgerId,
   groupTransactionsByDay,
   queryFilteredTransactions,
+  resolveTransactionAccountName,
+  resolveTransactionCategoryDisplay,
 } from '../engine/ledgerEngine';
 import { computeMonthlyBudgetOverview } from '../engine/v3Engine';
-import { ledgerActions } from '../store/ledgerStore';
+import { ledgerActions, useLedgerStore } from '../store/ledgerStore';
 import {
   ALL_LEDGERS_VIEW_ID,
   DEFAULT_LEDGER_ID,
@@ -58,47 +67,87 @@ export function TransactionsScreen({
   onEditTransaction,
   onOpenBudgetSetup,
 }: TransactionsScreenProps) {
-  const nowYm = useMemo(() => getYearMonth(Date.now()), []);
+  const [nowYm] = useState(() => getYearMonth(Date.now()));
   const [year, setYear] = useState(nowYm.year);
   const [month, setMonth] = useState(nowYm.month);
 
-  // 日历左右滑动切换月份（向左滑 = 下月，向右滑 = 上月）
-  const ymRef = useRef({ year, month });
-  ymRef.current = { year, month };
+  // 日历左右滑动切换月份（向左滑 = 下月，向右滑 = 上月）。
+  // PanResponder 只创建一次；月份经稳定回调读取最新值，避免闭包过期
+  const handleSwipeMonth = useStableCallback((dx: number) => {
+    if (Math.abs(dx) < 40) return;
+    const next = shiftMonth(year, month, dx < 0 ? 1 : -1);
+    setYear(next.year);
+    setMonth(next.month);
+  });
   const swipeResponder = useMemo(
     () =>
       PanResponder.create({
         onMoveShouldSetPanResponder: (_e, g) =>
           Math.abs(g.dx) > 12 && Math.abs(g.dx) > Math.abs(g.dy) * 1.5,
-        onPanResponderRelease: (_e, g) => {
-          if (Math.abs(g.dx) < 40) return;
-          const next = shiftMonth(ymRef.current.year, ymRef.current.month, g.dx < 0 ? 1 : -1);
-          setYear(next.year);
-          setMonth(next.month);
-        },
+        onPanResponderRelease: (_e, g) => handleSwipeMonth(g.dx),
       }),
-    []
+    [handleSwipeMonth]
   );
 
   const [showYmPicker, setShowYmPicker] = useState(false);
   const [pickerYear, setPickerYear] = useState(nowYm.year);
-  const [filterAccountId, setFilterAccountId] = useState<string | null>(null);
+  const [filterAccountId, setFilterAccountId] = useState<string | null>(externalFilterAccountId);
   const [filterCategoryId, setFilterCategoryId] = useState<string | null>(null);
   const [filterTagId, setFilterTagId] = useState<string | null>(null);
   const [filterType, setFilterType] = useState<TransactionType | 'all'>('all');
   const [keyword, setKeyword] = useState('');
+  /** 共享账本：按记账人筛选（null = 全部成员） */
+  const [filterCreatedBy, setFilterCreatedBy] = useState<string | null>(null);
   const [activeFilterDrawer, setActiveFilterDrawer] = useState<
-    'account' | 'category' | 'tag' | 'type' | null
+    'account' | 'category' | 'tag' | 'type' | 'creator' | null
   >(null);
+  const sync = useLedgerStore().sync;
+  /** 权限判断用的当前登录用户（未登录为 null：本地数据照常可编辑） */
+  const currentUserId = sync.session?.userId ?? null;
+  /** 记账人展示用的「我」：退出登录后本地数据仍归上一位账号，避免把自己的流水显示成「👤 成员」 */
+  const selfUserId = sync.session?.userId ?? sync.lastOwnerUserId ?? null;
 
-  useEffect(() => {
-    if (externalFilterAccountId) {
-      setFilterAccountId(externalFilterAccountId);
-    }
-  }, [externalFilterAccountId]);
+  // 资产页点进某账户时套用外部筛选：在渲染期对比上一次的值直接应用（不经过 effect）
+  const [appliedExternalFilter, setAppliedExternalFilter] = useState(externalFilterAccountId);
+  if (appliedExternalFilter !== externalFilterAccountId) {
+    setAppliedExternalFilter(externalFilterAccountId);
+    if (externalFilterAccountId) setFilterAccountId(externalFilterAccountId);
+  }
 
   const activeLedgerId = snapshot.activeLedgerId ?? DEFAULT_LEDGER_ID;
   const isAllLedgersView = activeLedgerId === ALL_LEDGERS_VIEW_ID;
+
+  // 共享账本的记账人选项：成员缓存 + 本月流水中出现过的其他记账人（成员缓存尚未同步时兜底）
+  const creatorOptions = useMemo(() => {
+    const options = new Map<string, string>();
+    const ledgerIds = isAllLedgersView
+      ? (snapshot.ledgers ?? []).map((l) => l.id)
+      : [activeLedgerId];
+    for (const ledgerId of ledgerIds) {
+      for (const m of getLedgerMembers(snapshot, ledgerId)) {
+        options.set(m.userId, m.displayName || '成员');
+      }
+    }
+    for (const tx of snapshot.transactions) {
+      // 未登录的本机记录（createdBy = local）与本人不算「他人」，不进筛选
+      if (tx.createdBy && isOtherCreator(tx.createdBy, selfUserId) && !options.has(tx.createdBy)) {
+        options.set(tx.createdBy, getTransactionCreatorName(tx, snapshot.ledgerMembers) || '成员');
+      }
+    }
+    return Array.from(options.entries())
+      .filter(([userId]) => userId !== selfUserId)
+      .map(([userId, name]) => ({ userId, name }));
+  }, [snapshot, activeLedgerId, isAllLedgersView, selfUserId]);
+  const showCreatorFilter =
+    creatorOptions.length > 0 ||
+    (isAllLedgersView
+      ? (snapshot.ledgers ?? []).some((l) => isSharedLedger(snapshot, l.id))
+      : isSharedLedger(snapshot, activeLedgerId));
+
+  /** 他人记的流水：只读展示（显示记账人徽章；编辑 / 删除 / 退款按权限隐藏）。本人与本机记录不显示 */
+  const creatorBadgeOf = (tx: Transaction): string | null =>
+    getOtherCreatorName(tx, snapshot.ledgerMembers, selfUserId);
+  const canModify = (tx: Transaction) => canUserEditTransaction(snapshot, tx, currentUserId);
 
   const monthlySummary = useMemo(
     () => computeMonthlySummary(snapshot, year, month, activeLedgerId),
@@ -121,6 +170,7 @@ export function TransactionsScreen({
         tagId: filterTagId,
         type: filterType,
         keyword,
+        createdBy: filterCreatedBy,
       }),
     [
       snapshot,
@@ -132,6 +182,7 @@ export function TransactionsScreen({
       filterTagId,
       filterType,
       keyword,
+      filterCreatedBy,
     ]
   );
 
@@ -161,10 +212,10 @@ export function TransactionsScreen({
 
   // 账单详情与操作弹窗
   const [detailTx, setDetailTx] = useState<Transaction | null>(null);
-  // 关闭动画期间保留上一次内容，避免抽屉先变空再收起
-  const lastDetailTxRef = useRef<Transaction | null>(null);
-  if (detailTx) lastDetailTxRef.current = detailTx;
-  const shownDetailTx = detailTx ?? lastDetailTxRef.current;
+  // 关闭动画期间保留上一次内容，避免抽屉先变空再收起（渲染期记录最后一次非空的 detailTx）
+  const [lastDetailTx, setLastDetailTx] = useState<Transaction | null>(null);
+  if (detailTx && detailTx !== lastDetailTx) setLastDetailTx(detailTx);
+  const shownDetailTx = detailTx ?? lastDetailTx;
   const [confirmDeleteTx, setConfirmDeleteTx] = useState<Transaction | null>(null);
 
   // 发起退款弹窗状态
@@ -189,6 +240,7 @@ export function TransactionsScreen({
     Boolean(filterCategoryId) ||
     Boolean(filterTagId) ||
     filterType !== 'all' ||
+    Boolean(filterCreatedBy) ||
     keyword.trim().length > 0;
 
   const clearAllFilters = () => {
@@ -196,12 +248,14 @@ export function TransactionsScreen({
     setFilterCategoryId(null);
     setFilterTagId(null);
     setFilterType('all');
+    setFilterCreatedBy(null);
     setKeyword('');
     setActiveFilterDrawer(null);
     onClearExternalFilterAccount();
   };
 
-  const openRefundModal = (tx: Transaction) => {
+  // useCallback：详情弹窗的 JSX 写在渲染期 IIFE 里，编译器推断不出该函数只在事件中调用
+  const openRefundModal = useCallback((tx: Transaction) => {
     const refunded = getRefundedAmountForExpense(snapshot, tx.id);
     const remaining = Math.max(0, tx.amount - refunded);
     setDetailTx(null);
@@ -210,7 +264,7 @@ export function TransactionsScreen({
     setRefundAccountId(tx.accountId);
     setRefundDateInput(formatDateInput(Date.now()));
     setRefundNote('');
-  };
+  }, [snapshot]);
 
   const handleConfirmRefund = () => {
     if (!refundTargetTx) return;
@@ -236,20 +290,22 @@ export function TransactionsScreen({
   };
 
   const getTransactionVisual = (tx: Transaction) => {
-    const acc = snapshot.accounts.find((a) => a.id === tx.accountId);
-    const toAcc = tx.toAccountId
-      ? snapshot.accounts.find((a) => a.id === tx.toAccountId)
-      : null;
+    // 账户 / 分类优先读本地；共享账本中对方使用本机不存在的账户或自定义分类时，回退到流水上的名称快照（只读展示）
+    const accountName = resolveTransactionAccountName(snapshot, tx.accountId, tx.accountLabel);
+    const toAccountName = resolveTransactionAccountName(snapshot, tx.toAccountId, tx.toAccountLabel);
 
     if (tx.type === 'transfer') {
-      const transferCat = tx.categoryId
-        ? getCategoryDisplayPath(snapshot.categories, tx.categoryId)
-        : null;
-      const baseSub = transferCat ? transferCat.label : '内部转账';
+      const transferCat = resolveTransactionCategoryDisplay(
+        snapshot,
+        tx.categoryId,
+        tx.categoryLabel
+      );
+      const hasTransferCat = Boolean(tx.categoryId);
+      const baseSub = hasTransferCat ? transferCat.label : '内部转账';
       return {
-        icon: transferCat ? transferCat.icon : '⇄',
+        icon: hasTransferCat ? transferCat.icon : '⇄',
         color: COLORS.transfer,
-        title: `${acc?.name ?? '账户'} ➔ ${toAcc?.name ?? '账户'}`,
+        title: `${accountName} ➔ ${toAccountName}`,
         amountText: formatCents(tx.amount, { showSymbol: true }),
         amountColor: COLORS.transfer,
         accountSubtitle:
@@ -266,7 +322,7 @@ export function TransactionsScreen({
         title: '余额调整（平账）',
         amountText: formatCents(tx.amount, { showSymbol: true, showPlus: true }),
         amountColor: COLORS.transfer,
-        accountSubtitle: acc?.name ?? '账户',
+        accountSubtitle: accountName,
       };
     }
 
@@ -277,11 +333,11 @@ export function TransactionsScreen({
         title: '报销核销入账',
         amountText: formatCents(tx.amount, { showSymbol: true, showPlus: true }),
         amountColor: COLORS.income,
-        accountSubtitle: `入账至 ${acc?.name ?? '账户'}`,
+        accountSubtitle: `入账至 ${accountName}`,
       };
     }
 
-    const catInfo = getCategoryDisplayPath(snapshot.categories, tx.categoryId);
+    const catInfo = resolveTransactionCategoryDisplay(snapshot, tx.categoryId, tx.categoryLabel);
 
     if (tx.type === 'refund') {
       return {
@@ -290,7 +346,7 @@ export function TransactionsScreen({
         title: `退款 · ${catInfo.label}`,
         amountText: formatCents(tx.amount, { showSymbol: true, showPlus: true }),
         amountColor: COLORS.income,
-        accountSubtitle: `退回 ${acc?.name ?? '账户'}`,
+        accountSubtitle: `退回 ${accountName}`,
       };
     }
 
@@ -301,7 +357,7 @@ export function TransactionsScreen({
         title: catInfo.label,
         amountText: formatCents(tx.amount, { showSymbol: true, showPlus: true }),
         amountColor: COLORS.income,
-        accountSubtitle: acc?.name ?? '账户',
+        accountSubtitle: accountName,
       };
     }
 
@@ -312,7 +368,7 @@ export function TransactionsScreen({
       title: catInfo.label,
       amountText: `-${formatCents(tx.amount, { showSymbol: true })}`,
       amountColor: COLORS.expense,
-      accountSubtitle: acc?.name ?? '账户',
+      accountSubtitle: accountName,
     };
   };
 
@@ -325,6 +381,9 @@ export function TransactionsScreen({
   const selectedTagFilterName = filterTagId
     ? `#${snapshot.tags.find((t) => t.id === filterTagId)?.name ?? '标签'}`
     : '全部标签';
+  const selectedCreatorFilterName = filterCreatedBy
+    ? `👤 ${filterCreatedBy === selfUserId ? '仅看我' : creatorOptions.find((c) => c.userId === filterCreatedBy)?.name ?? '成员'}`
+    : '全部成员';
 
   const typeLabelMap: Record<TransactionType | 'all', string> = {
     all: '全部类型',
@@ -598,6 +657,19 @@ export function TransactionsScreen({
               </Text>
             </Pressable>
 
+            {showCreatorFilter && (
+              <Pressable
+                style={[styles.filterPill, filterCreatedBy && styles.filterPillActive]}
+                onPress={() =>
+                  setActiveFilterDrawer(activeFilterDrawer === 'creator' ? null : 'creator')
+                }
+              >
+                <Text style={[styles.filterPillText, filterCreatedBy && styles.filterPillTextActive]}>
+                  {selectedCreatorFilterName} ▾
+                </Text>
+              </Pressable>
+            )}
+
             {hasAnyFilter && (
               <Pressable style={styles.clearFilterPill} onPress={clearAllFilters}>
                 <Text style={styles.clearFilterText}>✕ 重置筛选</Text>
@@ -756,6 +828,59 @@ export function TransactionsScreen({
               ))}
             </View>
           )}
+
+          {activeFilterDrawer === 'creator' && (
+            <View style={styles.drawerBox}>
+              <Pressable
+                style={[styles.drawerChip, !filterCreatedBy && styles.drawerChipActive]}
+                onPress={() => {
+                  setFilterCreatedBy(null);
+                  setActiveFilterDrawer(null);
+                }}
+              >
+                <Text style={[styles.drawerChipText, !filterCreatedBy && styles.drawerChipTextActive]}>
+                  全部成员
+                </Text>
+              </Pressable>
+              {selfUserId && (
+                <Pressable
+                  style={[styles.drawerChip, filterCreatedBy === selfUserId && styles.drawerChipActive]}
+                  onPress={() => {
+                    setFilterCreatedBy(selfUserId);
+                    setActiveFilterDrawer(null);
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.drawerChipText,
+                      filterCreatedBy === selfUserId && styles.drawerChipTextActive,
+                    ]}
+                  >
+                    仅看我
+                  </Text>
+                </Pressable>
+              )}
+              {creatorOptions.map((creator) => (
+                <Pressable
+                  key={creator.userId}
+                  style={[styles.drawerChip, filterCreatedBy === creator.userId && styles.drawerChipActive]}
+                  onPress={() => {
+                    setFilterCreatedBy(creator.userId);
+                    setActiveFilterDrawer(null);
+                  }}
+                >
+                  <Text
+                    style={[
+                      styles.drawerChipText,
+                      filterCreatedBy === creator.userId && styles.drawerChipTextActive,
+                    ]}
+                  >
+                    👤 {creator.name}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          )}
         </View>
 
         {/* 按日分组流水列表 */}
@@ -853,8 +978,15 @@ export function TransactionsScreen({
                         <Text style={styles.txNote}>{tx.note}</Text>
                       ) : null}
 
-                      {(refunded > 0 || txTags.length > 0 || Boolean(txBook)) && (
+                      {(refunded > 0 || txTags.length > 0 || Boolean(txBook) || creatorBadgeOf(tx)) && (
                         <View style={styles.badgesWrap}>
+                          {creatorBadgeOf(tx) && (
+                            <View style={[styles.statusBadge, { backgroundColor: COLORS.accentSoft }]}>
+                              <Text style={[styles.statusBadgeText, { color: COLORS.accent }]}>
+                                👤 {creatorBadgeOf(tx)}
+                              </Text>
+                            </View>
+                          )}
                           {txBook && (
                             <View style={styles.ledgerBadge}>
                               <Text style={styles.ledgerBadgeText}>
@@ -916,9 +1048,12 @@ export function TransactionsScreen({
                 detailTx.type === 'expense' &&
                 detailTx.reimbursableStatus !== 'settled' &&
                 detailTx.amount - refunded > 0;
+              const editable = canModify(detailTx);
               const canEdit =
+                editable &&
                 detailTx.type !== 'reimbursement_settle' &&
                 detailTx.reimbursableStatus !== 'settled';
+              const canRefundAllowed = editable && canRefund;
 
               return (
                 <>
@@ -932,6 +1067,12 @@ export function TransactionsScreen({
                   </View>
 
                   <View style={styles.detailInfoList}>
+                    {creatorBadgeOf(detailTx) && (
+                      <View style={styles.detailInfoRow}>
+                        <Text style={styles.detailInfoLabel}>记账人</Text>
+                        <Text style={styles.detailInfoVal}>👤 {creatorBadgeOf(detailTx)}</Text>
+                      </View>
+                    )}
                     <View style={styles.detailInfoRow}>
                       <Text style={styles.detailInfoLabel}>账户</Text>
                       <Text style={styles.detailInfoVal}>{vis.accountSubtitle}</Text>
@@ -966,7 +1107,7 @@ export function TransactionsScreen({
                   </View>
 
                   <View style={styles.detailActionsCol}>
-                    {canRefund && (
+                    {canRefundAllowed && (
                       <Pressable
                         style={[styles.detailActionBtn, { backgroundColor: COLORS.incomeSoft }]}
                         onPress={() => openRefundModal(detailTx)}
@@ -990,18 +1131,25 @@ export function TransactionsScreen({
                       </Pressable>
                     )}
 
-                    <Pressable
-                      style={[styles.detailActionBtn, { backgroundColor: '#FEF2F2' }]}
-                      onPress={() => {
-                        const target = detailTx;
-                        setDetailTx(null);
-                        setConfirmDeleteTx(target);
-                      }}
-                    >
-                      <Text style={[styles.detailActionText, { color: COLORS.danger }]}>
-                        🗑️ 删除账单并回滚余额
+                    {editable && (
+                      <Pressable
+                        style={[styles.detailActionBtn, { backgroundColor: '#FEF2F2' }]}
+                        onPress={() => {
+                          const target = detailTx;
+                          setDetailTx(null);
+                          setConfirmDeleteTx(target);
+                        }}
+                      >
+                        <Text style={[styles.detailActionText, { color: COLORS.danger }]}>
+                          🗑️ 删除账单并回滚余额
+                        </Text>
+                      </Pressable>
+                    )}
+                    {!editable && creatorBadgeOf(detailTx) && (
+                      <Text style={styles.readOnlyHint}>
+                        👤 该账单由 {creatorBadgeOf(detailTx)} 记录，你只能查看
                       </Text>
-                    </Pressable>
+                    )}
                   </View>
                 </>
               );
@@ -1371,6 +1519,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 11,
     paddingVertical: 7,
     borderRadius: 10,
+  },
+  readOnlyHint: {
+    fontSize: 12,
+    lineHeight: 18,
+    color: COLORS.textMuted,
+    textAlign: 'center',
   },
   clearFilterText: {
     fontSize: 12,
