@@ -948,3 +948,58 @@ test('PostgREST 兼容性：memberToRow 不含 updated_at，reimbursementTombsto
     http.restore();
   }
 });
+
+test('remerge 使用 getLatestSnapshot 时不绕过认领与 Phase 1 迁移，且多账号默认账本互不撞主键', async () => {
+  const legacySnap = spend(createInitialSnapshot(T0), 8888, T0);
+  const http = installFakeServer({
+    legacySnapshot: extractSyncPayload(legacySnap),
+  });
+  try {
+    // 模拟真实 ledgerStore.ts：传入未认领的 createInitialSnapshot（含 ledger_default）与 getLatestSnapshot
+    const unclaimedA = createInitialSnapshot(T0);
+    const resA = await runRelationalSync(
+      deps({
+        userId: USER,
+        snapshot: unclaimedA,
+        getLatestSnapshot: () => unclaimedA,
+      })
+    );
+    assert.ok(resA.ok, resA.ok ? '' : resA.error);
+    if (!resA.ok) return;
+    // 1. 推送到云端 ledgers 的 ID 必须是认领后的 ledger_${USER}_default，绝不包含 'ledger_default'
+    assert.ok(http.server.tables.ledgers.some((l) => l.id === `ledger_${USER}_default` && l.owner_id === USER));
+    assert.ok(!http.server.tables.ledgers.some((l) => l.id === 'ledger_default'));
+    // 2. 旧快照里的流水不能因 getLatestSnapshot 丢失
+    assert.equal(resA.snapshot.transactions.length, 1);
+    assert.equal(resA.snapshot.transactions[0].amount, 8888);
+    assert.equal(resA.snapshot.transactions[0].ledgerId, `ledger_${USER}_default`);
+
+    // 3. 第二个账号 PARTNER 用自己未认领的默认账本同步时，不会撞主键触发 42501 RLS 拒绝
+    const unclaimedB = spend(createInitialSnapshot(T0 + 1000), 6666, T0 + 1000);
+    const clientB = createPostgRestClient(CONFIG);
+    const sessionB = { ...SESSION, userId: PARTNER, email: 'partner@example.com', accessToken: 'access-2' };
+    const restB: RelationalRest = {
+      select: (path, query) => clientB.select(sessionB, path, query),
+      upsert: (table, onConflict, rows) => clientB.upsert(sessionB, table, onConflict, rows),
+      patch: (table, query, body) => clientB.patch(sessionB, table, query, body),
+    };
+    const resB = await runRelationalSync({
+      rest: restB,
+      fetchLegacySnapshot: async () => null,
+      userId: PARTNER,
+      displayName: '伴侣',
+      email: sessionB.email,
+      snapshot: unclaimedB,
+      syncState: { ...EMPTY_SYNC_STATE },
+      getLatestSnapshot: () => unclaimedB,
+      now: () => T0 + 200_000,
+    });
+    assert.ok(resB.ok, resB.ok ? '' : resB.error);
+    if (!resB.ok) return;
+    assert.ok(http.server.tables.ledgers.some((l) => l.id === `ledger_${PARTNER}_default` && l.owner_id === PARTNER));
+    assert.ok(!http.server.tables.ledgers.some((l) => l.id === 'ledger_default'));
+    assert.equal(resB.snapshot.transactions[0].ledgerId, `ledger_${PARTNER}_default`);
+  } finally {
+    http.restore();
+  }
+});

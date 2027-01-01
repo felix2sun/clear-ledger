@@ -100,15 +100,28 @@ function toSession(raw: any): SyncSession {
   };
 }
 
+/** 单次 HTTP 请求超时时间（毫秒），防止弱网/跨境请求无限卡在「同步中」 */
+export const REQUEST_TIMEOUT_MS = 20_000;
+
 async function safeFetch(url: string, init: RequestInit): Promise<Response> {
+  const ownController =
+    !init.signal && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ownController
+    ? setTimeout(() => ownController.abort(), REQUEST_TIMEOUT_MS)
+    : null;
   try {
-    return await fetch(url, init);
+    return await fetch(url, ownController ? { ...init, signal: ownController.signal } : init);
   } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new SupabaseSyncError('网络请求超时，请检查网络后重试');
+    }
     throw new SupabaseSyncError(
       err?.message?.includes('network') || err?.name === 'TypeError'
         ? '网络连接失败，请检查网络后重试'
         : err?.message || '网络请求失败'
     );
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
 }
 
@@ -126,18 +139,24 @@ async function request<T>(
 }
 
 /** PostgREST 业务表读写的统一错误文案；常见云端配置问题给出可操作提示 */
-function describeRestError(status: number, body: any): string {
+function describeRestError(status: number, body: any, target?: string): string {
   const code: string = body?.code ?? '';
   const detail: string = body?.message || body?.hint || '';
   if (code === 'PGRST205' || status === 404) {
-    return '云端尚未创建 V2 关系表，请先在 Supabase SQL Editor 执行建表脚本（user_sync_meta / ledgers / transactions 等）';
+    return target
+      ? `云端尚未创建 V2 关系表（${target}），请先在 Supabase SQL Editor 执行建表脚本（user_sync_meta / ledgers / transactions 等）`
+      : '云端尚未创建 V2 关系表，请先在 Supabase SQL Editor 执行建表脚本（user_sync_meta / ledgers / transactions 等）';
   }
   if (code === '42501' || /permission denied/i.test(detail)) {
-    return '云端拒绝访问（RLS 权限不足），请检查 Supabase 建表脚本中的 GRANT 与 RLS 策略';
+    const scope = [target, detail ? `RLS/权限不足：${detail}` : 'RLS/权限不足']
+      .filter(Boolean)
+      .join('，');
+    return `云端拒绝访问（${scope}），请检查 Supabase 的 GRANT 与 RLS 策略`;
   }
   if (status === 401) return '登录已过期，请重新登录';
   if (status === 409) return '云端数据已存在，请重新同步';
-  return detail ? `云端请求失败（HTTP ${status}：${detail}）` : `云端请求失败（HTTP ${status}）`;
+  const suffix = [target, detail].filter(Boolean).join('：');
+  return suffix ? `云端请求失败（HTTP ${status}，${suffix}）` : `云端请求失败（HTTP ${status}）`;
 }
 
 /** 把 PostgREST 查询参数拼到 URL 上（值做 URL 编码；表名来自代码常量不做编码） */
@@ -180,7 +199,7 @@ export function createPostgRestClient(config: SupabaseConfig): PostgRestClient {
       const { body } = await request<unknown[]>(
         buildRestUrl(baseUrl, path, query),
         { method: 'GET', headers: headers(session, 'return=representation') },
-        describeRestError
+        (status, errBody) => describeRestError(status, errBody, path)
       );
       return (Array.isArray(body) ? body : []) as T[];
     },
@@ -193,7 +212,7 @@ export function createPostgRestClient(config: SupabaseConfig): PostgRestClient {
           headers: headers(session, 'resolution=merge-duplicates,return=minimal'),
           body: JSON.stringify(rows),
         },
-        describeRestError
+        (status, errBody) => describeRestError(status, errBody, table)
       );
     },
 
@@ -205,7 +224,7 @@ export function createPostgRestClient(config: SupabaseConfig): PostgRestClient {
           headers: headers(session, 'return=minimal'),
           body: JSON.stringify(body),
         },
-        describeRestError
+        (status, errBody) => describeRestError(status, errBody, table)
       );
     },
 
@@ -217,7 +236,7 @@ export function createPostgRestClient(config: SupabaseConfig): PostgRestClient {
           headers: headers(session, 'return=representation'),
           body: JSON.stringify(args),
         },
-        describeRpcError
+        (status, errBody) => describeRpcError(status, errBody, `rpc/${fn}`)
       );
       return body;
     },
@@ -225,13 +244,13 @@ export function createPostgRestClient(config: SupabaseConfig): PostgRestClient {
 }
 
 /** Postgres 函数 RAISE EXCEPTION 的 message 转为可读提示（如邀请码失效） */
-function describeRpcError(status: number, body: any): string {
+function describeRpcError(status: number, body: any, target?: string): string {
   const raw: string = body?.message ?? '';
   if (raw === 'INVITE_NOT_FOUND') return '邀请码不存在，请核对后重试';
   if (raw === 'INVITE_EXPIRED') return '邀请码已过期，请让对方重新生成';
   if (raw === 'INVITE_LIMIT_REACHED') return '该邀请码的使用次数已达上限';
   if (raw === 'UNAUTHORIZED' || status === 401) return '登录已过期，请重新登录';
-  return describeRestError(status, body);
+  return describeRestError(status, body, target);
 }
 
 /** accessToken 剩余有效期不足 60 秒即视为即将过期 */

@@ -284,7 +284,8 @@ test('多张银行卡按 4 位尾号精确匹配，且商户自动向常用商�
   );
 
   assert.equal(draft.accountId, 'acc_cmb_6688');
-  assert.equal(draft.merchant, '瑞幸咖啡');
+  assert.equal(draft.merchant, '');
+  assert.equal(draft.note, '瑞幸咖啡');
 });
 
 test('支付宝支付消息长截图（zfb.jpg 真实 3 笔卡片坐标）：自动切分 3 笔、跳过“付款成功/自动扣款成功”、准确识别商户/付款方式/相对时间', () => {
@@ -355,7 +356,7 @@ test('支付宝支付消息长截图（zfb.jpg 真实 3 笔卡片坐标）：自
   // 卡片 1
   assert.equal(drafts[0]!.platform, 'alipay');
   assert.equal(drafts[0]!.amount, 11331);
-  assert.equal(drafts[0]!.merchant, 'ByteVirt LLC');
+  assert.equal(drafts[0]!.merchant, '');
   assert.equal(drafts[0]!.note, 'ByteVirt LLC');
   assert.equal(drafts[0]!.accountId, 'acc_credit_card');
   assert.equal(new Date(drafts[0]!.occurredAt).getDate(), 25);
@@ -365,7 +366,8 @@ test('支付宝支付消息长截图（zfb.jpg 真实 3 笔卡片坐标）：自
   // 卡片 2
   assert.equal(drafts[1]!.platform, 'alipay');
   assert.equal(drafts[1]!.amount, 1390);
-  assert.equal(drafts[1]!.merchant, '健力源餐饮运营');
+  assert.equal(drafts[1]!.merchant, '');
+  assert.equal(drafts[1]!.note, '健力源餐饮运营');
   assert.equal(drafts[1]!.categoryId, 'cat_food_meals');
   assert.equal(drafts[1]!.accountId, 'acc_alipay');
   assert.equal(new Date(drafts[1]!.occurredAt).getDate(), 25);
@@ -375,7 +377,8 @@ test('支付宝支付消息长截图（zfb.jpg 真实 3 笔卡片坐标）：自
   // 卡片 3
   assert.equal(drafts[2]!.platform, 'alipay');
   assert.equal(drafts[2]!.amount, 1000);
-  assert.equal(drafts[2]!.merchant, '雪球交通卡');
+  assert.equal(drafts[2]!.merchant, '');
+  assert.equal(drafts[2]!.note, '雪球交通卡');
   assert.equal(drafts[2]!.accountId, 'acc_huabei');
   assert.equal(drafts[2]!.categoryId, 'cat_trans_subway');
   assert.equal(new Date(drafts[2]!.occurredAt).getDate(), 24); // 2026-12-26 是周六，星期四是 24 号
@@ -405,7 +408,8 @@ test('微信支付通知卡片（wx.jpg 真实样式）：跳过“使用xxx支�
 
   assert.equal(draft.platform, 'wechat');
   assert.equal(draft.amount, 1000);
-  assert.equal(draft.merchant, '交运行');
+  assert.equal(draft.merchant, '');
+  assert.equal(draft.note, '交运行');
   assert.equal(draft.accountId, 'acc_credit_card');
   assert.equal(draft.categoryId, 'cat_trans_subway');
   assert.equal(new Date(draft.occurredAt).getDate(), 25);
@@ -449,11 +453,11 @@ Y 113.31
 
   assert.equal(drafts.length, 3);
   assert.deepEqual(
-    drafts.map((d) => [d.merchant, d.amount, d.accountId]),
+    drafts.map((d) => [d.merchant, d.note, d.amount, d.accountId]),
     [
-      ['ByteVirt LLC', 11331, 'acc_credit_card'],
-      ['健力源餐饮运营', 1390, 'acc_alipay'],
-      ['雪球交通卡', 1000, 'acc_huabei'],
+      ['', 'ByteVirt LLC', 11331, 'acc_credit_card'],
+      ['', '健力源餐饮运营', 1390, 'acc_alipay'],
+      ['', '雪球交通卡', 1000, 'acc_huabei'],
     ]
   );
 });

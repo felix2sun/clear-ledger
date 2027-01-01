@@ -111,6 +111,8 @@ export interface LedgerStoreState {
   sync: SyncState;
   /** 是否正在执行云同步 */
   syncing: boolean;
+  /** 当前同步阶段提示文案 */
+  syncProgress: string | null;
   syncError: string | null;
 }
 
@@ -124,6 +126,7 @@ let state: LedgerStoreState = {
   autoRecurringNotice: null,
   sync: EMPTY_SYNC_STATE,
   syncing: false,
+  syncProgress: null,
   syncError: null,
 };
 
@@ -254,6 +257,29 @@ async function loadSyncState(): Promise<void> {
   return syncInitialized;
 }
 
+/** 并发请求同时发现 token 临期 / 401 时复用同一次 refreshSession，避免 Refresh Token 轮换冲突 */
+let refreshInFlight: Promise<SyncSession> | null = null;
+
+async function refreshSessionExclusive(
+  client: ReturnType<typeof createSupabaseClient>,
+  stale: SyncSession
+): Promise<SyncSession> {
+  const current = state.sync.session;
+  if (current && current.accessToken !== stale.accessToken && !isSessionExpiring(current)) {
+    return current;
+  }
+  if (!refreshInFlight) {
+    refreshInFlight = (async () => {
+      const refreshed = await client.refreshSession(current ?? stale);
+      await commitSyncState({ session: refreshed });
+      return refreshed;
+    })().finally(() => {
+      refreshInFlight = null;
+    });
+  }
+  return refreshInFlight;
+}
+
 /**
  * 保证使用有效的 accessToken 执行请求：即将过期或返回 401 时自动用 refreshToken 刷新后重试一次。
  */
@@ -265,15 +291,13 @@ async function withFreshSession<T>(
   const client = createSupabaseClient(requireSupabaseConfig());
   let active = session;
   if (isSessionExpiring(active)) {
-    active = await client.refreshSession(active);
-    await commitSyncState({ session: active });
+    active = await refreshSessionExclusive(client, active);
   }
   try {
     return await run(active);
   } catch (err) {
     if (!(err instanceof SupabaseSyncError) || !err.unauthorized) throw err;
-    const refreshed = await client.refreshSession(active);
-    await commitSyncState({ session: refreshed });
+    const refreshed = await refreshSessionExclusive(client, active);
     return run(refreshed);
   }
 }
@@ -541,7 +565,7 @@ export const ledgerActions = {
       return { ok: false, error: err?.message ?? '同步配置缺失' };
     }
     syncing = true;
-    state = { ...state, syncing: true, syncError: null };
+    state = { ...state, syncing: true, syncProgress: '准备同步...', syncError: null };
     emitChange();
     try {
       const client = createSupabaseClient(config);
@@ -564,6 +588,10 @@ export const ledgerActions = {
         syncState: state.sync,
         getLatestSnapshot: () => state.snapshot,
         onMerged: (merged) => commitSnapshot(merged),
+        onProgress: (stage) => {
+          state = { ...state, syncProgress: stage };
+          emitChange();
+        },
       });
       if (!result.ok) {
         if (result.unauthorized) {
@@ -584,6 +612,7 @@ export const ledgerActions = {
         lastSyncedAt: result.syncState.lastSyncedAt,
         lastSyncedRevision: result.syncState.lastSyncedRevision,
         lastSyncedMetaHash: result.syncState.lastSyncedMetaHash,
+        lastSyncedDisplayName: result.syncState.lastSyncedDisplayName,
       });
       return {
         ok: true,
@@ -601,7 +630,7 @@ export const ledgerActions = {
       return { ok: false, error: message };
     } finally {
       syncing = false;
-      state = { ...state, syncing: false };
+      state = { ...state, syncing: false, syncProgress: null };
       emitChange();
     }
   },

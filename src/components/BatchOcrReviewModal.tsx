@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Image,
   Modal,
@@ -58,17 +58,36 @@ export function BatchOcrReviewModal({
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [expandedEditId, setExpandedEditId] = useState<string | null>(null);
   const [editingTimeDraftId, setEditingTimeDraftId] = useState<string | null>(null);
+  const [accountPickerState, setAccountPickerState] = useState<{
+    draftId: string;
+    field: 'accountId' | 'toAccountId';
+  } | null>(null);
 
   // 引导模式下的文本粘贴快速解析体验
   const [pasteText, setPasteText] = useState('');
   const [toast, setToast] = useState<{ text: string; type: 'info' | 'error' | 'success' } | null>(
     null
   );
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const showToast = (text: string, type: 'info' | 'error' | 'success' = 'info') => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
     setToast({ text, type });
-    setTimeout(() => setToast(null), 2500);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 2500);
   };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   // 打开弹窗 / 草稿变化时在渲染期重置为初始草稿（不经过 effect，首帧即为重置后的状态）
   const [appliedInput, setAppliedInput] = useState<{
@@ -86,6 +105,7 @@ export function BatchOcrReviewModal({
       setCheckedIds(initialDrafts.filter((d) => d.amount > 0).map((d) => d.id));
       setExpandedEditId(initialDrafts.find((d) => d.amount <= 0)?.id ?? null);
       setEditingTimeDraftId(null);
+      setAccountPickerState(null);
       setPasteText('');
       setToast(null);
     }
@@ -181,6 +201,9 @@ export function BatchOcrReviewModal({
   };
 
   const activeTimeDraft = drafts.find((d) => d.id === editingTimeDraftId) ?? null;
+  const activeAccountDraft = accountPickerState
+    ? drafts.find((d) => d.id === accountPickerState.draftId) ?? null
+    : null;
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
@@ -409,61 +432,37 @@ export function BatchOcrReviewModal({
                             </Pressable>
                           </View>
 
-                          {/* 账户微调 */}
-                          <Text style={styles.inlineLabel}>
-                            {item.type === 'transfer' ? '转出账户' : '账户'}
-                          </Text>
-                          <View style={styles.chipsWrap}>
-                            {activeAccounts.map((a) => (
-                              <Pressable
-                                key={a.id}
-                                style={[
-                                  styles.miniChip,
-                                  item.accountId === a.id && styles.miniChipActive,
-                                ]}
-                                onPress={() => updateDraftField(item.id, { accountId: a.id })}
-                              >
-                                <Text
-                                  style={[
-                                    styles.miniChipText,
-                                    item.accountId === a.id && styles.miniChipTextActive,
-                                  ]}
-                                >
-                                  {a.icon} {a.name}
-                                </Text>
-                              </Pressable>
-                            ))}
+                          {/* 账户微调（点击弹出选择列表，避免账户多时平铺拥挤） */}
+                          <View style={styles.inlineRow}>
+                            <Text style={styles.inlineLabel}>
+                              {item.type === 'transfer' ? '转出账户' : '账户'}
+                            </Text>
+                            <Pressable
+                              style={styles.inlinePillBtn}
+                              onPress={() =>
+                                setAccountPickerState({ draftId: item.id, field: 'accountId' })
+                              }
+                            >
+                              <Text style={styles.inlinePillText} numberOfLines={1}>
+                                {acc ? `${acc.icon} ${acc.name}` : '选择账户'} ▾
+                              </Text>
+                            </Pressable>
                           </View>
 
                           {item.type === 'transfer' ? (
-                            <>
+                            <View style={styles.inlineRow}>
                               <Text style={styles.inlineLabel}>转入账户</Text>
-                              <View style={styles.chipsWrap}>
-                                {activeAccounts
-                                  .filter((a) => a.id !== item.accountId)
-                                  .map((a) => (
-                                    <Pressable
-                                      key={a.id}
-                                      style={[
-                                        styles.miniChip,
-                                        item.toAccountId === a.id && styles.miniChipActive,
-                                      ]}
-                                      onPress={() =>
-                                        updateDraftField(item.id, { toAccountId: a.id })
-                                      }
-                                    >
-                                      <Text
-                                        style={[
-                                          styles.miniChipText,
-                                          item.toAccountId === a.id && styles.miniChipTextActive,
-                                        ]}
-                                      >
-                                        {a.icon} {a.name}
-                                      </Text>
-                                    </Pressable>
-                                  ))}
-                              </View>
-                            </>
+                              <Pressable
+                                style={styles.inlinePillBtn}
+                                onPress={() =>
+                                  setAccountPickerState({ draftId: item.id, field: 'toAccountId' })
+                                }
+                              >
+                                <Text style={styles.inlinePillText} numberOfLines={1}>
+                                  {toAcc ? `${toAcc.icon} ${toAcc.name}` : '选择转入账户'} ▾
+                                </Text>
+                              </Pressable>
+                            </View>
                           ) : (() => {
                             const primaryCats =
                               categoryIndex.primaryByType[item.type] ?? [];
@@ -582,6 +581,86 @@ export function BatchOcrReviewModal({
               }}
               onClose={() => setEditingTimeDraftId(null)}
             />
+          )}
+
+          {accountPickerState && activeAccountDraft && (
+            <Modal
+              visible={true}
+              transparent
+              animationType="fade"
+              onRequestClose={() => setAccountPickerState(null)}
+            >
+              <View style={styles.pickerBackdrop}>
+                <Pressable
+                  style={styles.backdropTouch}
+                  onPress={() => setAccountPickerState(null)}
+                />
+                <View style={styles.pickerSheet}>
+                  <View style={styles.pickerHeader}>
+                    <Text style={styles.pickerTitle}>
+                      {accountPickerState.field === 'toAccountId'
+                        ? '选择转入账户'
+                        : activeAccountDraft.type === 'transfer'
+                          ? '选择转出账户'
+                          : '选择账户'}
+                    </Text>
+                    <Pressable onPress={() => setAccountPickerState(null)}>
+                      <Text style={styles.closeText}>关闭</Text>
+                    </Pressable>
+                  </View>
+                  <ScrollView
+                    style={styles.pickerList}
+                    showsVerticalScrollIndicator={false}
+                  >
+                    {activeAccounts
+                      .filter(
+                        (a) =>
+                          accountPickerState.field !== 'toAccountId' ||
+                          a.id !== activeAccountDraft.accountId
+                      )
+                      .map((a) => {
+                        const selected =
+                          accountPickerState.field === 'toAccountId'
+                            ? activeAccountDraft.toAccountId === a.id
+                            : activeAccountDraft.accountId === a.id;
+                        return (
+                          <Pressable
+                            key={a.id}
+                            style={[styles.pickerRow, selected && styles.pickerRowActive]}
+                            onPress={() => {
+                              if (accountPickerState.field === 'toAccountId') {
+                                updateDraftField(activeAccountDraft.id, { toAccountId: a.id });
+                              } else {
+                                const patch: Partial<ParsedReceiptDraft> = { accountId: a.id };
+                                if (
+                                  activeAccountDraft.type === 'transfer' &&
+                                  activeAccountDraft.toAccountId === a.id
+                                ) {
+                                  patch.toAccountId =
+                                    activeAccounts.find((x) => x.id !== a.id)?.id ?? null;
+                                }
+                                updateDraftField(activeAccountDraft.id, patch);
+                              }
+                              setAccountPickerState(null);
+                            }}
+                          >
+                            <Text
+                              style={[
+                                styles.pickerRowText,
+                                selected && styles.pickerRowTextActive,
+                              ]}
+                              numberOfLines={1}
+                            >
+                              {a.icon} {a.name}
+                            </Text>
+                            {selected && <Text style={styles.pickerCheck}>✓</Text>}
+                          </Pressable>
+                        );
+                      })}
+                  </ScrollView>
+                </View>
+              </View>
+            </Modal>
           )}
         </View>
       </View>
@@ -887,5 +966,63 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: '700',
     color: COLORS.textInverse,
+  },
+  pickerBackdrop: {
+    flex: 1,
+    backgroundColor: COLORS.bgOverlay,
+    justifyContent: 'flex-end',
+  },
+  pickerSheet: {
+    backgroundColor: COLORS.bgCard,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    maxHeight: '60%',
+    paddingBottom: 22,
+  },
+  pickerHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 18,
+    paddingVertical: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.divider,
+  },
+  pickerTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: COLORS.textPrimary,
+  },
+  pickerList: {
+    paddingHorizontal: 14,
+    paddingTop: 8,
+  },
+  pickerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    borderRadius: 12,
+    marginBottom: 4,
+  },
+  pickerRowActive: {
+    backgroundColor: COLORS.primarySoft,
+  },
+  pickerRowText: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: COLORS.textPrimary,
+    flex: 1,
+  },
+  pickerRowTextActive: {
+    color: COLORS.primary,
+    fontWeight: '700',
+  },
+  pickerCheck: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: COLORS.primary,
+    marginLeft: 8,
   },
 });

@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.util.Log
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
@@ -53,8 +54,21 @@ class ShareIntentModule : Module() {
       appContext.currentActivity?.intent?.let { captureIntent(it, emitIfObserving = false) }
     }
 
+    OnActivityEntersForeground {
+      // 部分设备冷启动时 OnCreate 阶段 currentActivity 尚未就绪，进前台时第一时间补抓，防止分享方 URI 临时授权过期
+      appContext.currentActivity?.intent?.let { captureIntent(it, emitIfObserving = true) }
+    }
+
     OnStartObserving(EVENT_NAME) {
-      submitSafely { isObserving = true }
+      submitSafely {
+        isObserving = true
+        // 若在监听注册前已有 OnNewIntent / OnActivityEntersForeground 写入的积压图片，立即推送给 JS
+        if (pendingImages.isNotEmpty()) {
+          val images = pendingImages
+          pendingImages = emptyList()
+          sendEvent(EVENT_NAME, mapOf("images" to images))
+        }
+      }
     }
 
     OnStopObserving(EVENT_NAME) {
@@ -125,7 +139,7 @@ class ShareIntentModule : Module() {
   }
 
   private fun captureIntent(intent: Intent?, emitIfObserving: Boolean) {
-    val context = appContext.reactContext ?: return
+    val context = appContext.currentActivity ?: appContext.reactContext ?: return
     if (intent == null || intent === lastHandledIntent) return
     val action = intent.action ?: return
     if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
@@ -136,20 +150,31 @@ class ShareIntentModule : Module() {
     val intentType = intent.type?.lowercase()
     val hasImageMime = intentType?.startsWith("image/") == true ||
       uris.any { uri ->
-        try {
-          context.contentResolver.getType(uri)?.lowercase()?.startsWith("image/") == true
+        val resolverType = try {
+          context.contentResolver.getType(uri)?.lowercase()
         } catch (_: Exception) {
-          false
+          null
+        }
+        if (resolverType?.startsWith("image/") == true) {
+          true
+        } else {
+          // 兼容部分国产 ROM 分享时 type 为 */* 或 application/octet-stream，按扩展名兜底识别图片
+          val name = queryDisplayName(context, uri) ?: uri.lastPathSegment ?: ""
+          val ext = name.substringAfterLast('.', "").lowercase()
+          ext in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp")
         }
       }
     if (!hasImageMime) return
 
     lastHandledIntent = intent
-    val appCtx = context.applicationContext
+    val copyCtx = appContext.currentActivity ?: context.applicationContext
 
     submitSafely {
-      val images = uris.mapNotNull { uri -> copyToInbox(appCtx, uri, intentType) }
-      if (images.isEmpty()) return@submitSafely
+      val images = uris.mapNotNull { uri -> copyToInbox(copyCtx, uri, intentType) }
+      if (images.isEmpty()) {
+        Log.w("ShareIntent", "Failed to copy any shared image URI to inbox (count=${uris.size})")
+        return@submitSafely
+      }
 
       if (emitIfObserving && isObserving) {
         // 热启动且 JS 已注册监听时直接推送事件，不再堆积到 pendingImages

@@ -1208,11 +1208,11 @@ function parseRowsToSingleDraft(
   const alipayBillCat = sanitizeOcrText(findValueByLabels(rows, ['账单分类']) ?? '');
 
   const rawMerchant = sanitizeOcrText(heroTitle) || labeledMerchant;
-  const merchant = matchSavedMerchant(rawMerchant, snapshot.merchants);
+  const detectedMerchant = matchSavedMerchant(rawMerchant, snapshot.merchants);
 
   const noteParts: string[] = [];
-  if (merchant) noteParts.push(merchant);
-  if (labeledGoods && labeledGoods !== merchant && !merchant.includes(labeledGoods)) {
+  if (detectedMerchant) noteParts.push(detectedMerchant);
+  if (labeledGoods && labeledGoods !== detectedMerchant && !detectedMerchant.includes(labeledGoods)) {
     noteParts.push(labeledGoods);
   }
   const note = sanitizeOcrText(noteParts.join(' - ')).slice(0, 80);
@@ -1280,15 +1280,15 @@ function parseRowsToSingleDraft(
     direction === 'transfer'
       ? null
       : resolveCategoryByRules(
-          `${merchant} ${labeledMerchant} ${labeledGoods} ${alipayBillCat}`,
-          merchant,
+          `${detectedMerchant} ${labeledMerchant} ${labeledGoods} ${alipayBillCat}`,
+          detectedMerchant,
           direction,
           snapshot.categories,
           snapshot.merchantCategoryMap ?? {}
         );
 
   const confidence: ParsedReceiptDraft['confidence'] =
-    amountCents > 0 && (merchant.length > 0 || direction === 'transfer')
+    amountCents > 0 && (detectedMerchant.length > 0 || direction === 'transfer')
       ? 'high'
       : amountCents > 0
         ? 'medium'
@@ -1307,7 +1307,8 @@ function parseRowsToSingleDraft(
     toAccountId,
     categoryId,
     occurredAt,
-    merchant,
+    // 识图结果不填充“商户”字段，识别到的商户统一写入备注（note）
+    merchant: '',
     note,
     confidence,
     rawText: joinedText,

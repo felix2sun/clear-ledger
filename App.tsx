@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
+  AppState,
   Easing,
   Image,
   Modal,
@@ -431,18 +432,32 @@ function MainAppContent() {
     }
   }, [showRecordModal, showBatchOcrModal, ocrRecognizingText]);
 
-  // 系统分享：热启动/回前台走事件，冷启动在数据就绪后取一次暂存的分享图片
+  // 系统分享：热启动/回前台走事件，冷启动与切回前台时兜底拉取一次暂存的分享图片
   useEffect(() => {
     if (!ready || !isShareIntentAvailable()) return;
+    const drainPendingSharedImages = () => {
+      void getInitialSharedImages().then((images) => {
+        if (images.length > 0) {
+          void sharedImagesHandlerRef.current(images);
+        }
+      });
+    };
+
     const unsubscribe = addShareIntentListener((images) => {
       void sharedImagesHandlerRef.current(images);
     });
-    void getInitialSharedImages().then((images) => {
-      if (images.length > 0) {
-        void sharedImagesHandlerRef.current(images);
+    drainPendingSharedImages();
+
+    const appStateSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        drainPendingSharedImages();
       }
     });
-    return unsubscribe;
+
+    return () => {
+      unsubscribe();
+      appStateSub.remove();
+    };
   }, [ready]);
 
   const splashOverlay = !splashDone ? (

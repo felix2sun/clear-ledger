@@ -827,18 +827,59 @@ async function pullAll(
   userId: string,
   local: LedgerSnapshot,
   cursors: Partial<Record<SyncTableName, string>>,
-  existingMeta: UserSyncMetaRow | null
-): Promise<{ pulled: PulledRows; cursors: Partial<Record<SyncTableName, string>> }> {
+  existingMeta: UserSyncMetaRow | null,
+  fetchMetaInParallel = false
+): Promise<{ pulled: PulledRows; cursors: Partial<Record<SyncTableName, string>>; meta: UserSyncMetaRow | null }> {
   const nextCursors: Partial<Record<SyncTableName, string>> = { ...cursors };
 
-  const ledgersPull = await pullPaged<LedgerRow>(rest, 'ledgers', 'id', { cursor: cursors.ledgers });
-  if (ledgersPull.cursor) nextCursors.ledgers = ledgersPull.cursor;
+  const pullSimple = async <R extends { server_updated_at?: string | null }>(
+    table: SyncTableName,
+    tieBreak = 'id'
+  ) => {
+    const res = await pullPaged<R>(rest, table, tieBreak, { cursor: cursors[table] });
+    if (res.cursor) nextCursors[table] = res.cursor;
+    return res.rows;
+  };
 
-  // 我的成员行（含已软删除）：用于发现新加入 / 已退出的账本
-  const myMembersPull = await pullPaged<LedgerMemberRow>(rest, 'ledger_members', 'ledger_id', {
-    cursor: cursors.ledger_members,
-    filter: { user_id: `eq.${userId}` },
-  });
+  // 所有互不依赖的表在同一次 Promise.all 中并行拉取，大幅压减跨境 RTT
+  const [
+    metaRows,
+    ledgersPull,
+    myMembersPull,
+    accounts,
+    categories,
+    tags,
+    merchants,
+    recurringRules,
+    budgets,
+    transactions,
+    reimbursementItems,
+  ] = await Promise.all([
+    fetchMetaInParallel
+      ? rest.select<UserSyncMetaRow>('user_sync_meta', {
+          user_id: `eq.${userId}`,
+          select: '*',
+          limit: '1',
+        })
+      : Promise.resolve<UserSyncMetaRow[] | null>(null),
+    pullPaged<LedgerRow>(rest, 'ledgers', 'id', { cursor: cursors.ledgers }),
+    // 我的成员行（含已软删除）：用于发现新加入 / 已退出的账本
+    pullPaged<LedgerMemberRow>(rest, 'ledger_members', 'ledger_id', {
+      cursor: cursors.ledger_members,
+      filter: { user_id: `eq.${userId}` },
+    }),
+    pullSimple<AccountRow>('accounts'),
+    pullSimple<CategoryRow>('categories'),
+    pullSimple<TagRow>('tags'),
+    pullSimple<MerchantRow>('merchants'),
+    pullSimple<RecurringRuleRow>('recurring_rules'),
+    pullSimple<BudgetRow>('budgets'),
+    pullSimple<TransactionRow>('transactions'),
+    pullSimple<ReimbursementItemRow>('reimbursement_items', 'expense_transaction_id'),
+  ]);
+
+  const resolvedMeta = fetchMetaInParallel ? (metaRows?.[0] ?? null) : existingMeta;
+  if (ledgersPull.cursor) nextCursors.ledgers = ledgersPull.cursor;
   if (myMembersPull.cursor) nextCursors.ledger_members = myMembersPull.cursor;
 
   const localLedgerIds = new Set((local.ledgers ?? []).map((l) => l.id));
@@ -857,9 +898,15 @@ async function pullAll(
     }
   }
 
-  // 账本范围内全部成员（成员列表很小，不做增量）
+  // 仅在首次同步、发现成员变动或存在共享账本时查询全部成员列表，纯个人账本日常增量跳过此 RTT
+  const shouldFetchMembers =
+    scopeLedgerIds.length > 0 &&
+    (cursors.ledger_members == null ||
+      myMembersPull.rows.length > 0 ||
+      (local.ledgers ?? []).some((l) => l.isShared) ||
+      ledgerRows.some((l) => l.is_shared));
   let memberRows: LedgerMemberRow[] = [];
-  if (scopeLedgerIds.length > 0) {
+  if (shouldFetchMembers) {
     memberRows = dedupeBy(
       (await pullPaged<LedgerMemberRow>(rest, 'ledger_members', 'user_id', {
         filter: inFilter('ledger_id', scopeLedgerIds),
@@ -867,24 +914,6 @@ async function pullAll(
       (m) => `${m.ledger_id}:${m.user_id}`
     );
   }
-
-  const pullSimple = async <R extends { server_updated_at?: string | null }>(
-    table: SyncTableName,
-    tieBreak = 'id'
-  ) => {
-    const res = await pullPaged<R>(rest, table, tieBreak, { cursor: cursors[table] });
-    if (res.cursor) nextCursors[table] = res.cursor;
-    return res.rows;
-  };
-
-  const accounts = await pullSimple<AccountRow>('accounts');
-  const categories = await pullSimple<CategoryRow>('categories');
-  const tags = await pullSimple<TagRow>('tags');
-  const merchants = await pullSimple<MerchantRow>('merchants');
-  const recurringRules = await pullSimple<RecurringRuleRow>('recurring_rules');
-  const budgets = await pullSimple<BudgetRow>('budgets');
-  const transactions = await pullSimple<TransactionRow>('transactions');
-  const reimbursementItems = await pullSimple<ReimbursementItemRow>('reimbursement_items', 'expense_transaction_id');
 
   // 新增账本兜底：全量拉取该账本的流水 / 预算 / 报销明细（游标较新时历史行不会再出现在增量结果里）
   if (newLedgerIds.length > 0) {
@@ -917,9 +946,10 @@ async function pullAll(
         reimbursementItems,
         (r) => `${r.settlement_transaction_id}:${r.expense_transaction_id}`
       ),
-      meta: existingMeta,
+      meta: resolvedMeta,
     },
     cursors: nextCursors,
+    meta: resolvedMeta,
   };
 }
 
@@ -938,6 +968,8 @@ export interface RelationalSyncDeps {
   getLatestSnapshot?: () => LedgerSnapshot;
   /** 合并完成（推送前）回调，便于 UI 尽早展示云端数据 */
   onMerged?: (snapshot: LedgerSnapshot) => void;
+  /** 同步阶段进度回调（用于按钮展示当前阶段） */
+  onProgress?: (stage: string) => void;
   now?: () => number;
 }
 
@@ -957,72 +989,136 @@ export async function runRelationalSync(deps: RelationalSyncDeps): Promise<Relat
   const { rest, userId } = deps;
   const now = deps.now ?? Date.now;
   try {
-    // 1. 迁移检查：远端 user_sync_meta.migrated_from_snapshot_at 为空 ➔ 执行 Phase 1 ➔ Phase 2 一次性迁移
-    const metaRows = await rest.select<UserSyncMetaRow>('user_sync_meta', {
-      user_id: `eq.${userId}`,
-      select: '*',
-      limit: '1',
-    });
-    const existingMeta = metaRows[0] ?? null;
-    const needsMigration = !existingMeta?.migrated_from_snapshot_at;
+    // 1. 迁移检查：已完成 V2 同步的设备跳过独立预检 RTT，把 user_sync_meta 并入 pullAll 并行拉取
+    const fastIncremental =
+      deps.syncState.syncProtocolVersion === 2 && deps.syncState.lastPushedAt != null;
+    let existingMeta: UserSyncMetaRow | null = null;
+    let needsMigration = false;
+    let legacyPayload: Partial<SyncableLedgerPayload> | null = null;
 
-    // 2. 迁移源合并 + 本地认领（幂等）
-    let local = deps.snapshot;
-    if (needsMigration) {
-      let legacy: RemoteSnapshotRecord | null = null;
-      try {
-        legacy = await deps.fetchLegacySnapshot();
-      } catch (err) {
-        // 全新 V2 部署可能未创建旧表 user_snapshots（404），视为无旧快照直接继续迁移
-        if (!(err instanceof SupabaseSyncError && err.status === 404)) throw err;
-      }
-      if (legacy?.payload) {
-        local = mergeSnapshots(local, legacy.payload as Partial<SyncableLedgerPayload>);
+    if (!fastIncremental) {
+      deps.onProgress?.('检查云端状态...');
+      const metaRows = await rest.select<UserSyncMetaRow>('user_sync_meta', {
+        user_id: `eq.${userId}`,
+        select: '*',
+        limit: '1',
+      });
+      existingMeta = metaRows[0] ?? null;
+      needsMigration = !existingMeta?.migrated_from_snapshot_at;
+
+      if (needsMigration) {
+        let legacy: RemoteSnapshotRecord | null = null;
+        try {
+          legacy = await deps.fetchLegacySnapshot();
+        } catch (err) {
+          // 全新 V2 部署可能未创建旧表 user_snapshots（404），视为无旧快照直接继续迁移
+          if (!(err instanceof SupabaseSyncError && err.status === 404)) throw err;
+        }
+        if (legacy?.payload) {
+          legacyPayload = legacy.payload as Partial<SyncableLedgerPayload>;
+        }
       }
     }
-    local = claimLocalSnapshotForUser(local, userId, deps.displayName);
+
+    // 2. 迁移源合并 + 本地认领（幂等）
+    const prepareLocal = (snap: LedgerSnapshot): LedgerSnapshot =>
+      claimLocalSnapshotForUser(
+        legacyPayload ? mergeSnapshots(snap, legacyPayload) : snap,
+        userId,
+        deps.displayName
+      );
+    const local = prepareLocal(deps.snapshot);
 
     // 3. Pull
-    const pulledAll = await pullAll(rest, userId, local, deps.syncState.tableCursors ?? {}, existingMeta);
+    deps.onProgress?.('拉取云端变更...');
+    const pulledAll = await pullAll(
+      rest,
+      userId,
+      local,
+      deps.syncState.tableCursors ?? {},
+      existingMeta,
+      fastIncremental
+    );
+    if (fastIncremental) {
+      existingMeta = pulledAll.meta;
+    }
     const options: MergeOptions = {
       userId,
       preferRemoteForPristineSeeds: deps.syncState.lastPushedAt == null,
       lastSyncedMetaHash: deps.syncState.lastSyncedMetaHash ?? null,
     };
     const remerge = () =>
-      mergeRelationalPull(deps.getLatestSnapshot ? deps.getLatestSnapshot() : local, pulledAll.pulled, options);
+      mergeRelationalPull(
+        deps.getLatestSnapshot ? prepareLocal(deps.getLatestSnapshot()) : local,
+        pulledAll.pulled,
+        options
+      );
     const merged = remerge();
     deps.onMerged?.(merged);
 
-    // 4. Push：profiles ➔ 业务表（按外键顺序）➔ 软删除
+    // 4. Push：分层并行，无变化时跳过 profiles 与 user_sync_meta 冗余请求
     const pushStart = now();
-    await rest.upsert('profiles', 'user_id', [
-      {
-        user_id: userId,
-        display_name: deps.displayName,
-        email: deps.email,
-        updated_at: new Date(pushStart).toISOString(),
-      },
-    ]);
+    const shouldPushProfile =
+      needsMigration ||
+      deps.syncState.lastPushedAt == null ||
+      deps.syncState.lastSyncedDisplayName !== deps.displayName;
     const plan = buildPushPlan(merged, deps.syncState, userId, pulledAll.pulled);
-    for (const batch of plan.upserts) {
-      await rest.upsert(batch.table, batch.onConflict, batch.rows);
-    }
-    for (const patch of plan.patches) {
-      await rest.patch(patch.table, patch.query, patch.body);
-    }
-    // 迁移完成后写入 migrated_from_snapshot_at；重复迁移因全量 Upsert 而幂等安全
     const metaPayload = metaPayloadFromSnapshot(merged);
-    await rest.upsert('user_sync_meta', 'user_id', [
-      {
-        user_id: userId,
-        schema_version: 2,
-        migrated_from_snapshot_at: needsMigration
-          ? new Date(pushStart).toISOString()
-          : existingMeta?.migrated_from_snapshot_at ?? null,
-        ...metaPayload,
-      },
+    const nextMetaHash = metaHash(metaPayload);
+    const shouldPushMeta =
+      needsMigration ||
+      !existingMeta ||
+      nextMetaHash !== deps.syncState.lastSyncedMetaHash;
+
+    if (shouldPushProfile || plan.pushedCount > 0 || plan.deletedCount > 0 || shouldPushMeta) {
+      deps.onProgress?.('上传本地变更...');
+    }
+    if (shouldPushProfile) {
+      await rest.upsert('profiles', 'user_id', [
+        {
+          user_id: userId,
+          display_name: deps.displayName,
+          email: deps.email,
+          updated_at: new Date(pushStart).toISOString(),
+        },
+      ]);
+    }
+    const runUpsertTables = async (tables: readonly string[]) => {
+      const target = new Set(tables);
+      const batches = plan.upserts.filter((b) => target.has(b.table));
+      if (batches.length > 0) {
+        await Promise.all(batches.map((b) => rest.upsert(b.table, b.onConflict, b.rows)));
+      }
+    };
+    await runUpsertTables(['ledgers']);
+    await runUpsertTables([
+      'ledger_members',
+      'accounts',
+      'categories',
+      'tags',
+      'merchants',
+      'recurring_rules',
     ]);
+    await runUpsertTables(['budgets', 'transactions']);
+    const layer5: Promise<void>[] = [
+      runUpsertTables(['reimbursement_items']),
+      ...plan.patches.map((patch) => rest.patch(patch.table, patch.query, patch.body)),
+    ];
+    await Promise.all(layer5);
+
+    if (shouldPushMeta) {
+      deps.onProgress?.('收尾保存...');
+      await rest.upsert('user_sync_meta', 'user_id', [
+        {
+          user_id: userId,
+          schema_version: 2,
+          migrated_from_snapshot_at: needsMigration
+            ? new Date(pushStart).toISOString()
+            : existingMeta?.migrated_from_snapshot_at ?? null,
+          ...metaPayload,
+        },
+      ]);
+    }
 
     const stats: SyncStats = {
       pulled:
@@ -1050,7 +1146,8 @@ export async function runRelationalSync(deps: RelationalSyncDeps): Promise<Relat
         lastPushedAt: pushStart,
         lastSyncedAt: now(),
         lastSyncedRevision: null,
-        lastSyncedMetaHash: metaHash(metaPayload),
+        lastSyncedMetaHash: nextMetaHash,
+        lastSyncedDisplayName: deps.displayName,
       },
       remerge,
       stats,

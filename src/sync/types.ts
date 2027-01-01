@@ -48,6 +48,8 @@ export interface SyncState {
   lastPushedAt?: number | null;
   /** 上次与云端达成一致的 user_sync_meta 摘要（account_types / merchantCategoryMap 等整行字段的 LWW 依据） */
   lastSyncedMetaHash?: string | null;
+  /** 上次已同步到云端 profiles 的昵称，未变化时跳过冗余 Upsert */
+  lastSyncedDisplayName?: string | null;
 }
 
 export const EMPTY_SYNC_STATE: SyncState = {

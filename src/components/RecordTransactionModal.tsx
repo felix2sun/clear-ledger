@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Keyboard,
   Platform,
@@ -121,8 +121,14 @@ export function RecordTransactionModal({
 
   const showToast = (text: string, type: 'info' | 'error' | 'success' = 'info') => {
     setToast({ text, type });
-    setTimeout(() => setToast(null), 2200);
   };
+
+  // 任意来源触发的 toast（包含渲染期 prefillDraft 自动提示）均在 2.4 秒后自动消失
+  useEffect(() => {
+    if (!toast) return;
+    const timer = setTimeout(() => setToast(null), 2400);
+    return () => clearTimeout(timer);
+  }, [toast]);
 
   const dismissKeypad = () => {
     if (keypadVisible) {
@@ -240,7 +246,7 @@ export function RecordTransactionModal({
       setOccurredAt(prefillDraft.occurredAt || now);
       setReimbursable(false);
       setSelectedTagIds([]);
-      setMerchant(prefillDraft.merchant || '');
+      setMerchant('');
       setNote(prefillDraft.note || '');
 
       if (prefillDraft.categoryId) {

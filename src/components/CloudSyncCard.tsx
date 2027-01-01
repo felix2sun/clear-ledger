@@ -18,7 +18,7 @@ type AuthMode = 'signin' | 'signup';
  * 云同步卡片（扁平紧凑风格）：Supabase 配置（可折叠）、邮箱登录/注册/退出、同步状态与「立即同步」。
  */
 export function CloudSyncCard({ onNotify }: { onNotify: (text: string, type?: 'info' | 'error' | 'success') => void }) {
-  const { sync, syncing } = useLedgerStore();
+  const { sync, syncing, syncProgress } = useLedgerStore();
   const [showConfig, setShowConfig] = useState(false);
   const [showLogin, setShowLogin] = useState(false);
   const [urlInput, setUrlInput] = useState(sync.supabaseUrl);
@@ -269,7 +269,9 @@ export function CloudSyncCard({ onNotify }: { onNotify: (text: string, type?: 'i
               {syncing ? (
                 <ActivityIndicator size="small" color={COLORS.textInverse} />
               ) : null}
-              <Text style={styles.primaryBtnText}>{syncing ? '同步中...' : '立即同步'}</Text>
+              <Text style={styles.primaryBtnText}>
+                {syncing ? syncProgress || '同步中...' : '立即同步'}
+              </Text>
             </Pressable>
             <Pressable style={[styles.secondaryBtn, styles.btnFlex]} onPress={handleSignOut}>
               <Text style={styles.secondaryBtnText}>退出登录</Text>

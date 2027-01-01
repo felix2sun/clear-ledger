@@ -478,14 +478,23 @@ async function recognizeViaCloudVision(
         : null;
 
     const rawMerchant = sanitizeOcrText(parsed.merchant);
-    const merchant = matchSavedMerchant(rawMerchant, snapshot.merchants);
+    const detectedMerchant = matchSavedMerchant(rawMerchant, snapshot.merchants);
     const rawNote = sanitizeOcrText(parsed.note);
-    // 若备注与商户完全重复则留空，避免界面重复显示
-    const note = rawNote && rawNote.toLowerCase() === merchant.toLowerCase() ? '' : rawNote;
+    // 识图结果不填充“商户”字段，识别到的商户统一写入备注（note）
+    const noteParts: string[] = [];
+    if (detectedMerchant) noteParts.push(detectedMerchant);
+    if (
+      rawNote &&
+      rawNote.toLowerCase() !== detectedMerchant.toLowerCase() &&
+      !detectedMerchant.toLowerCase().includes(rawNote.toLowerCase())
+    ) {
+      noteParts.push(rawNote);
+    }
+    const note = sanitizeOcrText(noteParts.join(' - ')).slice(0, 80);
 
     const learnedCatId =
-      type !== 'transfer' && merchant
-        ? snapshot.merchantCategoryMap?.[normalizeMerchantKey(merchant).toLowerCase()]
+      type !== 'transfer' && detectedMerchant
+        ? snapshot.merchantCategoryMap?.[normalizeMerchantKey(detectedMerchant).toLowerCase()]
         : undefined;
 
     const validCat =
@@ -501,8 +510,8 @@ async function recognizeViaCloudVision(
               )
             ? parsed.categoryId
             : resolveCategoryByRules(
-                `${merchant} ${rawMerchant} ${note}`,
-                merchant,
+                `${detectedMerchant} ${rawMerchant} ${note}`,
+                detectedMerchant,
                 type,
                 snapshot.categories,
                 snapshot.merchantCategoryMap ?? {}
@@ -526,7 +535,7 @@ async function recognizeViaCloudVision(
       toAccountId: validToAcc,
       categoryId: validCat,
       occurredAt,
-      merchant,
+      merchant: '',
       note,
       confidence: amount > 0 ? 'high' : 'low',
       rawText: rawContent,

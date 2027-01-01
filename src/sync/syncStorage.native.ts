@@ -2,13 +2,15 @@ import * as SQLite from 'expo-sqlite';
 import { SyncState } from './types';
 import { SyncStateStorage } from './syncStorageMemory';
 
-/** 与账本共用同一数据库文件，但使用独立表，不会被 saveSnapshotSerial 的 DELETE 清空 */
-const DB_NAME = 'jianzhang_v1.db';
+/** 独立 SQLite 文件，彻底消除与主账本库 jianzhang_v1.db 的写锁竞争 */
+const DB_NAME = 'jianzhang_sync_v1.db';
+/** 旧版存放在主账本库的 device_sync_state 表中，首次读取时平滑迁移 */
+const LEGACY_DB_NAME = 'jianzhang_v1.db';
 const STATE_KEY = 'sync_state_v1';
 
 /**
- * Native：SQLite 独立表 `device_sync_state`（key/value）。
- * 该表不在 saveSnapshotSerial 的事务删除范围内，因此账本重写、重置数据都不会丢失登录态与同步状态。
+ * Native：独立 SQLite 文件 `jianzhang_sync_v1.db` 内的 `device_sync_state` 表（key/value）。
+ * 与账本库物理隔离：既不会被 saveSnapshotSerial 清空，也不会与大事务写入竞争 SQLite 锁。
  */
 class ExpoSQLiteSyncStateStorage implements SyncStateStorage {
   private dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -35,15 +37,40 @@ class ExpoSQLiteSyncStateStorage implements SyncStateStorage {
     return this.dbPromise;
   }
 
+  private async readLegacyValue(): Promise<string | null> {
+    try {
+      const legacyDb = await SQLite.openDatabaseAsync(LEGACY_DB_NAME);
+      const row = await legacyDb.getFirstAsync<{ value: string | null }>(
+        'SELECT value FROM device_sync_state WHERE key = ?',
+        STATE_KEY
+      );
+      return row?.value ?? null;
+    } catch {
+      // 旧库不存在或无 device_sync_state 表时静默忽略
+      return null;
+    }
+  }
+
   async load(): Promise<SyncState | null> {
     const db = await this.getDb();
     const row = await db.getFirstAsync<{ value: string | null }>(
       'SELECT value FROM device_sync_state WHERE key = ?',
       STATE_KEY
     );
-    if (!row?.value) return null;
+    let raw = row?.value ?? null;
+    if (!raw) {
+      raw = await this.readLegacyValue();
+      if (raw) {
+        await db.runAsync(
+          'INSERT OR REPLACE INTO device_sync_state (key, value) VALUES (?, ?)',
+          STATE_KEY,
+          raw
+        );
+      }
+    }
+    if (!raw) return null;
     try {
-      return JSON.parse(row.value) as SyncState;
+      return JSON.parse(raw) as SyncState;
     } catch {
       return null;
     }

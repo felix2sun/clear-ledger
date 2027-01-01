@@ -56,9 +56,8 @@ export function claimLocalSnapshotForUser(
   if (!userId) return snapshot;
 
   const targetDefaultId = getPersonalDefaultLedgerId(userId);
-  const hasLegacyDefault = (snapshot.ledgers ?? []).some((l) => l.id === DEFAULT_LEDGER_ID);
   const remapLedgerId = (ledgerId: string | undefined): string | undefined =>
-    hasLegacyDefault && ledgerId === DEFAULT_LEDGER_ID ? targetDefaultId : ledgerId;
+    ledgerId === DEFAULT_LEDGER_ID ? targetDefaultId : ledgerId;
 
   // 账本：重映射默认账本 id；若认领账本已存在而旧备份又带回 ledger_default，则按 updatedAt 保留其一
   const ledgerById = new Map<string, LedgerBook>();
@@ -101,7 +100,7 @@ export function claimLocalSnapshotForUser(
 
   let tombstones: SyncTombstones | undefined = snapshot.tombstones;
   const legacyLedgerTombstone = snapshot.tombstones?.ledgers?.[DEFAULT_LEDGER_ID];
-  if (hasLegacyDefault && typeof legacyLedgerTombstone === 'number') {
+  if (typeof legacyLedgerTombstone === 'number') {
     const ledgerTombstones = snapshot.tombstones?.ledgers ?? {};
     const restLedgers = { ...ledgerTombstones };
     delete restLedgers[DEFAULT_LEDGER_ID];
