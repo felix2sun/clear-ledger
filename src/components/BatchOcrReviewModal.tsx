@@ -16,6 +16,7 @@ import { ledgerActions } from '../store/ledgerStore';
 import { LedgerSnapshot } from '../types/ledger';
 import { formatDateTimePill } from '../utils/date';
 import { centsToPlainInput, formatCents, yuanToCents } from '../utils/money';
+import { AccountCategoryPicker } from './AccountCategoryPicker';
 import { ToastBanner } from './ConfirmDialog';
 import { DateTimePickerModal } from './DateTimePickerModal';
 
@@ -610,53 +611,39 @@ export function BatchOcrReviewModal({
                   </View>
                   <ScrollView
                     style={styles.pickerList}
-                    showsVerticalScrollIndicator={false}
+                    showsVerticalScrollIndicator={true}
+                    persistentScrollbar={true}
                   >
-                    {activeAccounts
-                      .filter(
-                        (a) =>
-                          accountPickerState.field !== 'toAccountId' ||
-                          a.id !== activeAccountDraft.accountId
-                      )
-                      .map((a) => {
-                        const selected =
-                          accountPickerState.field === 'toAccountId'
-                            ? activeAccountDraft.toAccountId === a.id
-                            : activeAccountDraft.accountId === a.id;
-                        return (
-                          <Pressable
-                            key={a.id}
-                            style={[styles.pickerRow, selected && styles.pickerRowActive]}
-                            onPress={() => {
-                              if (accountPickerState.field === 'toAccountId') {
-                                updateDraftField(activeAccountDraft.id, { toAccountId: a.id });
-                              } else {
-                                const patch: Partial<ParsedReceiptDraft> = { accountId: a.id };
-                                if (
-                                  activeAccountDraft.type === 'transfer' &&
-                                  activeAccountDraft.toAccountId === a.id
-                                ) {
-                                  patch.toAccountId =
-                                    activeAccounts.find((x) => x.id !== a.id)?.id ?? null;
-                                }
-                                updateDraftField(activeAccountDraft.id, patch);
-                              }
-                              setAccountPickerState(null);
-                            }}
-                          >
-                            <Text
-                              style={[
-                                styles.pickerRowText,
-                                selected && styles.pickerRowTextActive,
-                              ]}
-                              numberOfLines={1}
-                            >
-                              {a.icon} {a.name}
-                            </Text>
-                            {selected && <Text style={styles.pickerCheck}>✓</Text>}
-                          </Pressable>
-                        );
-                      })}
+                    <AccountCategoryPicker
+                      snapshot={snapshot}
+                      selectedAccountId={
+                        accountPickerState.field === 'toAccountId'
+                          ? activeAccountDraft.toAccountId
+                          : activeAccountDraft.accountId
+                      }
+                      excludeAccountId={
+                        accountPickerState.field === 'toAccountId'
+                          ? activeAccountDraft.accountId
+                          : null
+                      }
+                      onSelect={(id) => {
+                        if (accountPickerState.field === 'toAccountId') {
+                          updateDraftField(activeAccountDraft.id, { toAccountId: id });
+                        } else {
+                          const patch: Partial<ParsedReceiptDraft> = { accountId: id };
+                          // 切换转出账户且与当前转入账户相同时，自动把转入账户换成另一个账户，避免转账双方冲突
+                          if (
+                            activeAccountDraft.type === 'transfer' &&
+                            activeAccountDraft.toAccountId === id
+                          ) {
+                            patch.toAccountId =
+                              activeAccounts.find((x) => x.id !== id)?.id ?? null;
+                          }
+                          updateDraftField(activeAccountDraft.id, patch);
+                        }
+                        setAccountPickerState(null);
+                      }}
+                    />
                   </ScrollView>
                 </View>
               </View>
@@ -995,34 +982,7 @@ const styles = StyleSheet.create({
   },
   pickerList: {
     paddingHorizontal: 14,
-    paddingTop: 8,
-  },
-  pickerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-    borderRadius: 12,
-    marginBottom: 4,
-  },
-  pickerRowActive: {
-    backgroundColor: COLORS.primarySoft,
-  },
-  pickerRowText: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: COLORS.textPrimary,
-    flex: 1,
-  },
-  pickerRowTextActive: {
-    color: COLORS.primary,
-    fontWeight: '700',
-  },
-  pickerCheck: {
-    fontSize: 15,
-    fontWeight: '800',
-    color: COLORS.primary,
-    marginLeft: 8,
+    paddingTop: 10,
+    paddingBottom: 4,
   },
 });

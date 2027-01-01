@@ -27,6 +27,7 @@ import {
   formatCents,
   yuanToCents,
 } from '../utils/money';
+import { AccountCategoryPicker } from './AccountCategoryPicker';
 import { CalculatorKeypad } from './CalculatorKeypad';
 import { ToastBanner } from './ConfirmDialog';
 import { DateTimePickerModal } from './DateTimePickerModal';
@@ -64,18 +65,6 @@ export function RecordTransactionModal({
   const activeAccounts = useMemo(
     () => snapshot.accounts.filter((a) => !a.isArchived && !a.isHidden),
     [snapshot.accounts]
-  );
-
-  // 账户选择器分组：与资产页一致，分为「资产账户」「信用 / 负债账户」
-  const groupedAccounts = useMemo(
-    () =>
-      [
-        { subType: 'asset', label: '资产账户', icon: '💰', kind: 'asset' as const },
-        { subType: 'liability', label: '信用 / 负债账户', icon: '💳', kind: 'liability' as const },
-      ]
-        .map((g) => ({ ...g, accounts: activeAccounts.filter((a) => a.kind === g.kind) }))
-        .filter((g) => g.accounts.length > 0),
-    [activeAccounts]
   );
 
   const activeLedgers = useMemo(
@@ -630,7 +619,7 @@ export function RecordTransactionModal({
               style={styles.middleScroll}
               contentContainerStyle={styles.middleContent}
               keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
+              showsVerticalScrollIndicator={true}
               onScrollBeginDrag={dismissKeypad}
             >
               <View style={styles.middleInnerPressable}>
@@ -836,49 +825,28 @@ export function RecordTransactionModal({
                   </View>
                 )}
 
-              {/* 账户就地展开选择器 */}
+              {/* 账户就地展开选择器（一二级折叠，key 随 main/to 切换重建以恢复默认展开） */}
               {showAccountPicker !== null && (
                 <View style={styles.inlinePickerCard}>
                   <Text style={styles.inlinePickerTitle}>
                     选择{showAccountPicker === 'to' ? '转入账户' : '账户'}
                   </Text>
-                  {groupedAccounts.map((group) => (
-                  <View key={group.subType} style={styles.accGroup}>
-                  <Text style={styles.accGroupTitle}>
-                    {group.label}
-                  </Text>
-                  <View style={styles.accountChipsWrap}>
-                    {group.accounts.map((acc) => {
-                      const currentId = showAccountPicker === 'to' ? toAccountId : accountId;
-                      const active = currentId === acc.id;
-                      return (
-                        <Pressable
-                          key={acc.id}
-                          style={[styles.accSelectChip, active && styles.accSelectChipActive]}
-                          onPress={() => {
-                            dismissKeypad();
-                            if (showAccountPicker === 'to') {
-                              setToAccountId(acc.id);
-                            } else {
-                              setAccountId(acc.id);
-                            }
-                            setShowAccountPicker(null);
-                          }}
-                        >
-                          <Text
-                            style={[
-                              styles.accSelectChipText,
-                              active && styles.accSelectChipTextActive,
-                            ]}
-                          >
-                            {acc.icon} {acc.name}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                  </View>
-                  </View>
-                  ))}
+                  <AccountCategoryPicker
+                    key={showAccountPicker}
+                    snapshot={snapshot}
+                    selectedAccountId={showAccountPicker === 'to' ? toAccountId : accountId}
+                    accentColor={accentColor}
+                    onBeforeInteract={dismissKeypad}
+                    onSelect={(id) => {
+                      dismissKeypad();
+                      if (showAccountPicker === 'to') {
+                        setToAccountId(id);
+                      } else {
+                        setAccountId(id);
+                      }
+                      setShowAccountPicker(null);
+                    }}
+                  />
                 </View>
               )}
 
@@ -1484,15 +1452,6 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   transferCatTitle: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: COLORS.textMuted,
-    marginBottom: 4,
-  },
-  accGroup: {
-    marginBottom: 6,
-  },
-  accGroupTitle: {
     fontSize: 11,
     fontWeight: '600',
     color: COLORS.textMuted,

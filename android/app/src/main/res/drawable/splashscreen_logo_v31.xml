@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 12+（API 31+）系统 SplashScreen 的 windowSplashScreenAnimatedIcon：
+  系统会把该 drawable 放进固定尺寸的图标框位，这里用 layer-list + 固定 width/height（144dp，
+  与 App.tsx splashLogo 一致）并居中，保证 logo 既不会被圆形裁切也不会被拉伸变形。
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+  <item
+    android:drawable="@drawable/splashscreen_logo"
+    android:gravity="center"
+    android:width="144dp"
+    android:height="144dp" />
+</layer-list>

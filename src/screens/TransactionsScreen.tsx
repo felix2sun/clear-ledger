@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import { AutoFocusTextInput, useModalKeyboardPadding } from '../components/AutoFocusTextInput';
+import { AccountCategoryPicker } from '../components/AccountCategoryPicker';
 import { ConfirmDialog, ToastBanner } from '../components/ConfirmDialog';
 import { DayTotal, MonthCalendar } from '../components/MonthCalendar';
 import { QuickModal } from '../components/QuickModal';
@@ -1157,7 +1158,7 @@ export function TransactionsScreen({
           </View>
       </QuickModal>
 
-      {/* 发起退款弹窗 */}
+      {/* 发起退款弹窗：限制最大高度，固定顶部标题与底部按钮栏，中间表单区域可滚动 */}
       <Modal
         visible={refundTargetTx !== null}
         transparent
@@ -1178,65 +1179,57 @@ export function TransactionsScreen({
               const remaining = Math.max(0, refundTargetTx.amount - refunded);
               return (
                 <>
-                  <Text style={styles.refundModalTitle}>发起订单退款</Text>
-                  <Text style={styles.refundModalDesc}>
-                    原支出 ¥{formatCents(refundTargetTx.amount)}，当前剩余可退 ¥
-                    {formatCents(remaining)}。跨月退款将按到账日更新账户余额，并自动回溯冲减原消费月份统计。
-                  </Text>
-
-                  <Text style={styles.fieldLabel}>退款金额 (元)</Text>
-                  <AutoFocusTextInput
-                    focusWhen={refundTargetTx !== null}
-                    style={styles.fieldInput}
-                    value={refundAmountInput}
-                    onChangeText={setRefundAmountInput}
-                    keyboardType="decimal-pad"
-                    placeholder="0.00"
-                    placeholderTextColor={COLORS.textMuted}
-                  />
-
-                  <Text style={styles.fieldLabel}>退回至账户</Text>
-                  <View style={styles.refundAccChips}>
-                    {snapshot.accounts
-                      .filter((a) => !a.isArchived)
-                      .map((acc) => (
-                        <Pressable
-                          key={acc.id}
-                          style={[
-                            styles.drawerChip,
-                            refundAccountId === acc.id && styles.drawerChipActive,
-                          ]}
-                          onPress={() => setRefundAccountId(acc.id)}
-                        >
-                          <Text
-                            style={[
-                              styles.drawerChipText,
-                              refundAccountId === acc.id && styles.drawerChipTextActive,
-                            ]}
-                          >
-                            {acc.icon} {acc.name}
-                          </Text>
-                        </Pressable>
-                      ))}
+                  <View style={styles.refundModalHeader}>
+                    <Text style={styles.refundModalTitle}>发起订单退款</Text>
                   </View>
 
-                  <Text style={styles.fieldLabel}>实际退款到账日期</Text>
-                  <TextInput
-                    style={styles.fieldInput}
-                    value={refundDateInput}
-                    onChangeText={setRefundDateInput}
-                    placeholder="YYYY-MM-DD"
-                    placeholderTextColor={COLORS.textMuted}
-                  />
+                  <ScrollView
+                    contentContainerStyle={styles.refundModalBody}
+                    showsVerticalScrollIndicator={true}
+                    persistentScrollbar={true}
+                    keyboardShouldPersistTaps="handled"
+                  >
+                    <Text style={styles.refundModalDesc}>
+                      原支出 ¥{formatCents(refundTargetTx.amount)}，当前剩余可退 ¥
+                      {formatCents(remaining)}。跨月退款将按到账日更新账户余额，并自动回溯冲减原消费月份统计。
+                    </Text>
 
-                  <Text style={styles.fieldLabel}>退款备注（可选）</Text>
-                  <TextInput
-                    style={styles.fieldInput}
-                    value={refundNote}
-                    onChangeText={setRefundNote}
-                    placeholder="例如：退货退款"
-                    placeholderTextColor={COLORS.textMuted}
-                  />
+                    <Text style={styles.fieldLabel}>退款金额 (元)</Text>
+                    <AutoFocusTextInput
+                      focusWhen={refundTargetTx !== null}
+                      style={styles.fieldInput}
+                      value={refundAmountInput}
+                      onChangeText={setRefundAmountInput}
+                      keyboardType="decimal-pad"
+                      placeholder="0.00"
+                      placeholderTextColor={COLORS.textMuted}
+                    />
+
+                    <Text style={styles.fieldLabel}>退回至账户</Text>
+                    <AccountCategoryPicker
+                      snapshot={snapshot}
+                      selectedAccountId={refundAccountId}
+                      onSelect={setRefundAccountId}
+                    />
+
+                    <Text style={styles.fieldLabel}>实际退款到账日期</Text>
+                    <TextInput
+                      style={styles.fieldInput}
+                      value={refundDateInput}
+                      onChangeText={setRefundDateInput}
+                      placeholder="YYYY-MM-DD"
+                      placeholderTextColor={COLORS.textMuted}
+                    />
+
+                    <Text style={styles.fieldLabel}>退款备注（可选）</Text>
+                    <TextInput
+                      style={styles.fieldInput}
+                      value={refundNote}
+                      onChangeText={setRefundNote}
+                      placeholder="例如：退货退款"
+                      placeholderTextColor={COLORS.textMuted}
+                    />
+                  </ScrollView>
 
                   <View style={styles.refundModalBtns}>
                     <Pressable
@@ -1771,20 +1764,33 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.bgCard,
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
-    padding: 20,
-    paddingBottom: 32,
+    maxHeight: '88%',
+    // 键盘弹起（遮罩补齐 paddingBottom）时随可用高度收缩，配合内部 ScrollView 滚动，避免顶部被顶出屏幕
+    flexShrink: 1,
+    overflow: 'hidden',
+  },
+  refundModalHeader: {
+    paddingHorizontal: 20,
+    paddingTop: 20,
+    paddingBottom: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.divider,
   },
   refundModalTitle: {
     fontSize: 18,
     fontWeight: '700',
     color: COLORS.textPrimary,
-    marginBottom: 6,
+  },
+  refundModalBody: {
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    paddingBottom: 4,
   },
   refundModalDesc: {
     fontSize: 12,
     lineHeight: 18,
     color: COLORS.textSecondary,
-    marginBottom: 12,
+    marginBottom: 4,
   },
   fieldLabel: {
     fontSize: 13,
@@ -1803,15 +1809,14 @@ const styles = StyleSheet.create({
     fontSize: 15,
     color: COLORS.textPrimary,
   },
-  refundAccChips: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
   refundModalBtns: {
     flexDirection: 'row',
     gap: 10,
-    marginTop: 18,
+    paddingHorizontal: 20,
+    paddingTop: 14,
+    paddingBottom: 32,
+    borderTopWidth: 1,
+    borderTopColor: COLORS.divider,
   },
   modalBtn: {
     flex: 1,
